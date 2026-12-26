@@ -13,6 +13,8 @@ from pydantic import field_validator, model_validator
 
 from maibot_sdk import Field, PluginConfigBase
 
+from .search_engines.registry import ENGINE_SPECS
+
 # ---------------------------------------------------------------------------
 # Sections
 # ---------------------------------------------------------------------------
@@ -36,20 +38,7 @@ EngineId = Literal[
 ]
 LEGACY_ENGINE_ORDER: tuple[EngineId, ...] = get_args(EngineId)
 # 行内下拉框直接显示保存值；这些名称同时也是配置文件中的稳定值。
-ENGINE_LABELS: dict[EngineId, str] = {
-    "deepseek": "DeepSeek",
-    "tavily": "Tavily",
-    "webz": "Webz.io",
-    "anysearch": "AnySearch",
-    "exa": "Exa",
-    "keenable": "Keenable",
-    "you": "You 搜索",
-    "you_news": "You 新闻",
-    "google": "Google",
-    "bing": "Bing",
-    "duckduckgo": "DuckDuckGo",
-    "sogou": "搜狗",
-}
+ENGINE_LABELS: dict[EngineId, str] = {name: ENGINE_SPECS[name].label for name in LEGACY_ENGINE_ORDER}
 _ENGINE_IDS = {label: engine for engine, label in ENGINE_LABELS.items()}
 
 

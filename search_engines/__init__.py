@@ -1,35 +1,19 @@
-"""
-搜索引擎模块
+"""按需解析公开的引擎类，未启用的引擎不加载额外依赖。"""
 
-提供统一的搜索引擎抽象接口和具体实现
-"""
+from .registry import ENGINE_SPECS
 
-from .anysearch import AnySearchEngine
-from .base import BaseSearchEngine, SearchResult
-from .deepseek import DeepSeekEngine
-from .exa import ExaEngine
-from .keenable import KeenableEngine
-from .google import GoogleEngine
-from .bing import BingEngine
-from .sogou import SogouEngine
-from .tavily import TavilyEngine
-from .webz import WebzEngine
-from .you import YouSearchEngine, YouLiveNewsEngine, YouContentsClient, YouImagesEngine
+_EXPORTS = {spec.class_name: spec for spec in ENGINE_SPECS.values()}
+__all__ = ["BaseSearchEngine", "SearchResult", *_EXPORTS]
 
-__all__ = [
-    "BaseSearchEngine",
-    "SearchResult",
-    "AnySearchEngine",
-    "DeepSeekEngine",
-    "ExaEngine",
-    "KeenableEngine",
-    "GoogleEngine",
-    "BingEngine",
-    "SogouEngine",
-    "TavilyEngine",
-    "WebzEngine",
-    "YouSearchEngine",
-    "YouLiveNewsEngine",
-    "YouContentsClient",
-    "YouImagesEngine",
-]
+
+def __getattr__(name: str) -> type:
+    if name in _EXPORTS:
+        value = _EXPORTS[name].load()
+    elif name in {"BaseSearchEngine", "SearchResult"}:
+        from . import base
+
+        value = getattr(base, name)
+    else:
+        raise AttributeError(name)
+    globals()[name] = value
+    return value
