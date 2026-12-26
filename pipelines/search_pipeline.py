@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Optional
 
+from ..search_engines.registry import ENGINE_SPECS
 from .llm_runner import LLMCallError
 from .prompts import build_summarize_prompt, format_results_for_prompt
 
@@ -81,7 +82,7 @@ class SearchPipeline:
         if not results:
             return f"关于「{question}」，我没有找到相关的网络信息。"
 
-        if last_engine in {"anysearch", "exa", "keenable", "webz"}:
+        if ENGINE_SPECS[last_engine].direct:
             logger.info("%s 直接返回 API 搜索内容,跳过网页抓取与本地 LLM 总结", last_engine)
             # Keenable 和 Webz 按结果条数控制篇幅，不截断服务商返回的片段。
             limit = None if last_engine in {"keenable", "webz"} else self._backend.max_content_length

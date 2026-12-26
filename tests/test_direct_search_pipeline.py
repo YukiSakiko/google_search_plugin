@@ -13,6 +13,7 @@ from plugins.google_search_plugin.config import EnginesSection, SearchBackendSec
 from plugins.google_search_plugin.pipelines.engine_chain import EngineChain, SearchResponse
 from plugins.google_search_plugin.pipelines.search_pipeline import SearchPipeline
 from plugins.google_search_plugin.search_engines.base import SearchResult
+from plugins.google_search_plugin.search_engines.registry import EngineSpec
 
 _ENGINE_NAMES = (
     "deepseek",
@@ -255,6 +256,39 @@ class DirectSearchPipelineTests(unittest.IsolatedAsyncioTestCase):
 
 
 class NewEngineFallbackTests(unittest.IsolatedAsyncioTestCase):
+    async def test_only_attempted_engines_are_constructed_and_clients_are_reused(self) -> None:
+        backend = SearchBackendSection(engine_order=["exa", "bing", "sogou"], content_timeout=8)
+        transport, workers = Mock(), Mock()
+        instances = []
+
+        def create(spec, config):
+            instances.append((spec.module, config))
+            return SimpleNamespace(search=AsyncMock(return_value=[_result()]))
+
+        with patch.object(EngineSpec, "create", create):
+            chain = EngineChain(EnginesSection(exa_enabled=False), backend, transport=transport, workers=workers)
+            self.assertEqual(instances, [])
+            self.assertEqual(await chain.search_with_fallback("  ", 1), ([], ""))
+            self.assertEqual(instances, [])
+            await chain.search_with_fallback("first", 2)
+            await chain.search_with_fallback("second", 2)
+            self.assertIs(chain.get_engine("bing"), chain.bing)
+            self.assertEqual([name for name, _ in instances], ["bing"])
+            self.assertIs(instances[0][1]["_transport"], transport)
+            self.assertIs(instances[0][1]["_workers"], workers)
+            chain.get_engine("you_contents")
+            self.assertEqual(instances[1][1]["timeout"], 8)
+            with self.assertRaises(AttributeError):
+                _ = chain.not_an_engine
+
+    async def test_unavailable_optional_client_does_not_block_the_next_engine(self) -> None:
+        backend = SearchBackendSection(engine_order=["duckduckgo", "bing"])
+        chain = EngineChain(EnginesSection(), backend)
+        bing = SimpleNamespace(search=AsyncMock(return_value=[_result()]))
+        with patch.object(EngineSpec, "create", side_effect=[ImportError("ddgs"), bing]):
+            self.assertEqual((await chain.search_with_fallback("q", 1)).engine, "bing")
+        bing.search.assert_awaited_once_with("q", 1)
+
     def setUp(self) -> None:
         network_guard = patch(
             "aiohttp.ClientSession",
