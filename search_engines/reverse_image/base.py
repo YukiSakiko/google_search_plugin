@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
+import json
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+from urllib.parse import unquote_plus, urlsplit
 
-from ...core.image_media import (
-    compute_image_hash as compute_image_hash,
-    detect_image_mime_and_ext as detect_image_mime_and_ext,
-    verify_image_data as verify_image_data,
-)
+from lxml import etree
+
+from ...core.image_media import compute_image_hash, detect_image_mime_and_ext, verify_image_data
+from ...core.urls import is_http_url
+
+__all__ = [
+    "ReverseImageMatch", "ReverseImageOutput", "compute_image_hash", "deduplicate_matches",
+    "detect_image_mime_and_ext", "extract_domain", "is_bing_internal_url", "is_google_internal_url",
+    "is_host_in", "is_yandex_internal_url", "json_attributes", "normalize_match_url", "parse_cookie_header",
+    "verify_image_data",
+]
 
 # 明确过滤的追踪查询参数（保持返回给 Planner / ContentFetcher 的 URL 干净）
 _TRACKING_QUERY_KEYS = frozenset(
@@ -59,7 +67,7 @@ _BING_INTERNAL_HOSTS = (
 )
 
 
-@dataclass
+@dataclass(slots=True)
 class ReverseImageMatch:
     """单条以图搜图关联页面结果。"""
 
@@ -70,7 +78,7 @@ class ReverseImageMatch:
     content: str = ""
 
 
-@dataclass
+@dataclass(slots=True)
 class ReverseImageOutput:
     """单个以图搜图引擎的标准化输出。"""
 
@@ -88,47 +96,45 @@ class ReverseImageOutput:
 
 
 def normalize_match_url(url: str) -> str:
-    """清洗匹配结果 URL，剥离常见追踪参数。"""
+    """拒绝异常地址；删除追踪字段时保留其余转义字符、顺序与签名。"""
     raw = (url or "").strip()
-    if not raw.startswith(("http://", "https://")):
+    if not is_http_url(raw):
         return ""
-    try:
-        parsed = urlparse(raw)
-        if not parsed.netloc:
-            return ""
-        if not parsed.query:
-            return raw
-        kept_pairs = [
-            (k, v)
-            for k, v in parse_qsl(parsed.query, keep_blank_values=True)
-            if k.lower() not in _TRACKING_QUERY_KEYS
-        ]
-        cleaned_query = urlencode(kept_pairs, doseq=True)
-        return urlunparse(parsed._replace(query=cleaned_query))
-    except Exception:
+    parsed = urlsplit(raw)
+    if not parsed.query:
         return raw
+    parts = parsed.query.split("&")
+    kept = [part for part in parts if unquote_plus(part.partition("=")[0]).lower() not in _TRACKING_QUERY_KEYS]
+    return raw if len(kept) == len(parts) else parsed._replace(query="&".join(kept)).geturl()
 
 
 def extract_domain(url: str) -> str:
-    """提取 URL 的主域名（去掉 www. 前缀）。"""
     try:
-        host = urlparse(url).netloc.lower().split(":", 1)[0]
-    except Exception:
+        return (urlsplit(url).hostname or "").rstrip(".").removeprefix("www.")
+    except ValueError:
         return ""
-    if host.startswith("www."):
-        host = host[4:]
-    return host
 
 
 def is_host_in(url: str, blocked_hosts: tuple[str, ...]) -> bool:
-    """判断 URL 主机是否属于指定域名集合及其子域。"""
-    try:
-        netloc = urlparse(url).netloc.lower().split(":", 1)[0]
-    except Exception:
-        return True
-    if not netloc:
-        return True
-    return any(netloc == host or netloc.endswith("." + host) for host in blocked_hosts)
+    host = extract_domain(url)
+    return not host or any(host == site or host.endswith("." + site) for site in blocked_hosts)
+
+
+def json_attributes(html_text: str, attr: str, fields: tuple[str, ...]) -> Iterator[dict[str, Any]]:
+    """逐个读取属性中的结构化数据，单个坏卡片不影响后续结果。"""
+    root = etree.HTML(html_text, parser=etree.HTMLParser(no_network=True))
+    if root is None:
+        return
+    for el in root.iterfind(f".//*[@{attr}]"):
+        raw = el.get(attr)
+        if not raw or not any(field in raw for field in fields):
+            continue
+        try:
+            value = json.loads(raw)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(value, dict):
+            yield value
 
 
 def is_google_internal_url(url: str) -> bool:
@@ -177,6 +183,8 @@ def parse_cookie_header(cookie_str: str, *, domain: str = ".google.com") -> list
 
 def deduplicate_matches(matches: list[ReverseImageMatch], limit: int) -> list[ReverseImageMatch]:
     """按归一化 URL 去重并截断至指定条数。"""
+    if limit <= 0:
+        return []
     result: list[ReverseImageMatch] = []
     seen_urls: set[str] = set()
     for item in matches:
@@ -184,11 +192,9 @@ def deduplicate_matches(matches: list[ReverseImageMatch], limit: int) -> list[Re
         if not cleaned_url or cleaned_url in seen_urls:
             continue
         seen_urls.add(cleaned_url)
-        title = " ".join((item.title or "").split()).strip()
-        if not title:
-            title = item.source or extract_domain(cleaned_url) or cleaned_url
         source = (item.source or "").strip() or extract_domain(cleaned_url)
-        snippet = " ".join((item.snippet or "").split()).strip()
+        title = " ".join((item.title or "").split()) or source or cleaned_url
+        snippet = " ".join((item.snippet or "").split())
         result.append(
             ReverseImageMatch(
                 title=title,
@@ -198,6 +204,6 @@ def deduplicate_matches(matches: list[ReverseImageMatch], limit: int) -> list[Re
                 content=item.content,
             )
         )
-        if limit > 0 and len(result) >= limit:
+        if len(result) >= limit:
             break
     return result

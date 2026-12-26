@@ -8,11 +8,8 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
-from typing import Optional
 
-from bs4 import BeautifulSoup
 from curl_cffi import requests as curl_requests
 
 from .base import (
@@ -21,6 +18,7 @@ from .base import (
     deduplicate_matches,
     extract_domain,
     is_bing_internal_url,
+    json_attributes,
     normalize_match_url,
 )
 
@@ -36,7 +34,7 @@ class BingVisualEngine:
         self,
         *,
         enabled: bool = True,
-        proxy: Optional[str] = None,
+        proxy: str | None = None,
         timeout: int = 20,
         language: str = "zh-CN",
     ) -> None:
@@ -45,7 +43,7 @@ class BingVisualEngine:
         self.timeout = max(int(timeout or 20), 5)
         self.language = (language or "zh-CN").strip()
 
-    def _proxies(self) -> Optional[dict[str, str]]:
+    def _proxies(self) -> dict[str, str] | None:
         if not self.proxy:
             return None
         return {"http": self.proxy, "https": self.proxy}
@@ -53,22 +51,13 @@ class BingVisualEngine:
     @staticmethod
     def parse_sbi_html(html_text: str, max_results: int = 8) -> list[ReverseImageMatch]:
         """从 Bing SBI 页面元素 ``[m]`` JSON 属性中提取关联页面。"""
-        soup = BeautifulSoup(html_text, "lxml")
         matches: list[ReverseImageMatch] = []
-
-        for el in soup.select("[m]"):
-            raw_m = el.get("m")
-            if not isinstance(raw_m, str) or "purl" not in raw_m:
-                continue
-            try:
-                data = json.loads(raw_m)
-            except ValueError:
-                continue
-            if not isinstance(data, dict):
-                continue
+        seen = set()
+        for data in json_attributes(html_text, "m", ("purl", "hostPageUrl")):
             purl = normalize_match_url(str(data.get("purl") or data.get("hostPageUrl") or ""))
-            if not purl or is_bing_internal_url(purl):
+            if not purl or purl in seen or is_bing_internal_url(purl):
                 continue
+            seen.add(purl)
             title = str(data.get("t") or data.get("name") or "").strip()
             domain = str(data.get("dm") or "").strip() or extract_domain(purl)
             snippet = str(data.get("desc") or "").strip()
@@ -81,6 +70,8 @@ class BingVisualEngine:
                 )
             )
 
+            if len(matches) >= max_results:
+                break
         return deduplicate_matches(matches, max_results)
 
     def _search_sync(self, *, image_url: str, max_results: int = 8) -> ReverseImageOutput:

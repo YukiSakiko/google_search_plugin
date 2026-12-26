@@ -13,11 +13,11 @@ import asyncio
 import json
 import logging
 import re
-from typing import Any, Optional
+from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from bs4 import BeautifulSoup
-from curl_cffi import CurlMime, requests as curl_requests
+from curl_cffi import CurlMime
+from curl_cffi import requests as curl_requests
 
 from .base import (
     ReverseImageMatch,
@@ -26,6 +26,7 @@ from .base import (
     detect_image_mime_and_ext,
     extract_domain,
     is_yandex_internal_url,
+    json_attributes,
     normalize_match_url,
 )
 
@@ -53,9 +54,7 @@ def _is_low_quality_spam(title: str, domain: str, url: str) -> bool:
     combined = f"{title} {domain} {url}".lower()
     if any(kw in combined for kw in _SPAM_KEYWORDS):
         return True
-    if _SPACED_CJK_SPAM_RE.search(title):
-        return True
-    return False
+    return bool(_SPACED_CJK_SPAM_RE.search(title))
 
 
 class YandexVisualEngine:
@@ -65,7 +64,7 @@ class YandexVisualEngine:
         self,
         *,
         enabled: bool = True,
-        proxy: Optional[str] = None,
+        proxy: str | None = None,
         timeout: int = 20,
         language: str = "zh-CN",
     ) -> None:
@@ -74,7 +73,7 @@ class YandexVisualEngine:
         self.timeout = max(int(timeout or 20), 5)
         self.language = (language or "zh-CN").strip()
 
-    def _proxies(self) -> Optional[dict[str, str]]:
+    def _proxies(self) -> dict[str, str] | None:
         if not self.proxy:
             return None
         return {"http": self.proxy, "https": self.proxy}
@@ -85,7 +84,7 @@ class YandexVisualEngine:
         if "showcaptcha" in low_url or "/captcha" in low_url:
             return True
         low_html = (html_text or "")[:12000].lower()
-        return "smartcaptcha" in low_html or "are you not a robot" in low_html
+        return any(word in low_html for word in ("smartcaptcha", "are you not a robot", "вы не робот"))
 
     @staticmethod
     def _parse_upload_payload(payload: Any) -> tuple[str, str]:
@@ -107,90 +106,71 @@ class YandexVisualEngine:
     @staticmethod
     def parse_sites_html(html_text: str, max_results: int = 8) -> tuple[list[ReverseImageMatch], list[str]]:
         """解析 Yandex cbir_page=sites 页面中的结构化 data-state JSON。"""
-        soup = BeautifulSoup(html_text, "lxml")
         matches: list[ReverseImageMatch] = []
+        similar: list[ReverseImageMatch] = []
         tags: list[str] = []
-        seen_tags: set[str] = set()
+        seen: set[str] = set()
+        fields = ("cbirSites", "cbirTags", "cbirSimilar")
 
-        for el in soup.select("[data-state]"):
-            raw_state = el.get("data-state")
-            if not isinstance(raw_state, str) or not raw_state.strip():
+        for state in json_attributes(html_text, "data-state", fields):
+            initial = state.get("initialState")
+            if not isinstance(initial, dict):
                 continue
-            if "cbirSites" not in raw_state and "cbirTags" not in raw_state and "cbirSimilar" not in raw_state:
-                continue
-            try:
-                state = json.loads(raw_state)
-            except ValueError:
-                continue
-            if not isinstance(state, dict):
-                continue
-            initial_state = state.get("initialState")
-            if not isinstance(initial_state, dict):
-                continue
-
-            # 1. 优先解析 cbirSites（精确页面匹配）
-            cbir_sites = initial_state.get("cbirSites")
-            if isinstance(cbir_sites, dict):
-                for site in cbir_sites.get("sites") or []:
+            sites = initial.get("cbirSites")
+            if isinstance(sites, dict) and len(matches) < max_results:
+                for site in sites.get("sites") or []:
                     if not isinstance(site, dict):
                         continue
                     url = normalize_match_url(str(site.get("url") or ""))
-                    if not url or is_yandex_internal_url(url):
+                    if not url or url in seen or is_yandex_internal_url(url):
                         continue
-                    title = str(site.get("title") or "").strip()
+                    title = str(site.get("title") or "")
                     domain = str(site.get("domain") or "").strip() or extract_domain(url)
                     if _is_low_quality_spam(title, domain, url):
                         continue
-                    desc = str(site.get("description") or "").strip()
-                    matches.append(
-                        ReverseImageMatch(
-                            title=title,
-                            url=url,
-                            source=domain,
-                            snippet=desc,
-                        )
-                    )
+                    seen.add(url)
+                    matches.append(ReverseImageMatch(title, url, domain, str(site.get("description") or "")))
+                    if len(matches) >= max_results:
+                        break
 
-            # 2. 提取视觉识别标签
-            cbir_tags = initial_state.get("cbirTags")
-            if isinstance(cbir_tags, dict):
-                for tag_item in cbir_tags.get("tags") or []:
-                    if not isinstance(tag_item, dict):
+            labels = initial.get("cbirTags")
+            if isinstance(labels, dict) and len(tags) < 8:
+                for label in labels.get("tags") or []:
+                    if not isinstance(label, dict):
                         continue
-                    text = str(tag_item.get("text") or "").strip()
-                    if text and text not in seen_tags:
-                        seen_tags.add(text)
+                    text = str(label.get("text") or "").strip()
+                    if text and text not in tags:
                         tags.append(text)
-                        if len(tags) >= 8:
+                        if len(tags) == 8:
                             break
 
-            # 3. cbirSites 为空时从 cbirSimilar 兜底提取来源 URL
-            if not matches:
-                cbir_similar = initial_state.get("cbirSimilar")
-                if isinstance(cbir_similar, dict):
-                    for thumb in cbir_similar.get("thumbs") or []:
-                        if not isinstance(thumb, dict):
-                            continue
-                        link_url = str(thumb.get("linkUrl") or "")
-                        qs = parse_qs(urlparse(link_url).query)
-                        img_url = normalize_match_url((qs.get("img_url") or [""])[0])
-                        if not img_url or is_yandex_internal_url(img_url):
-                            continue
-                        title = str(thumb.get("title") or "").strip()
-                        matches.append(
-                            ReverseImageMatch(
-                                title=title,
-                                url=img_url,
-                                source=extract_domain(img_url),
-                            )
-                        )
-
-        return deduplicate_matches(matches, max_results), tags
+            if len(matches) >= max_results and len(tags) >= 8:
+                break
+            # 相似图片可能先于精确匹配出现，只有整页都没有精确匹配时才使用。
+            alternatives = initial.get("cbirSimilar")
+            if not matches and isinstance(alternatives, dict) and len(similar) < max_results:
+                for thumb in alternatives.get("thumbs") or []:
+                    if not isinstance(thumb, dict):
+                        continue
+                    try:
+                        query = parse_qs(urlparse(str(thumb.get("linkUrl") or "")).query)
+                    except ValueError:
+                        continue
+                    url = normalize_match_url((query.get("img_url") or [""])[0])
+                    if not url or is_yandex_internal_url(url):
+                        continue
+                    title = str(thumb.get("title") or "")
+                    domain = extract_domain(url)
+                    if not _is_low_quality_spam(title, domain, url):
+                        similar.append(ReverseImageMatch(title, url, domain))
+                    if len(similar) >= max_results:
+                        break
+        return deduplicate_matches(matches or similar, max_results), tags
 
     def _search_sync(
         self,
         *,
-        image_bytes: Optional[bytes] = None,
+        image_bytes: bytes | None = None,
         image_url: str = "",
         max_results: int = 8,
     ) -> ReverseImageOutput:
@@ -283,7 +263,7 @@ class YandexVisualEngine:
     async def search(
         self,
         *,
-        image_bytes: Optional[bytes] = None,
+        image_bytes: bytes | None = None,
         image_url: str = "",
         max_results: int = 8,
     ) -> ReverseImageOutput:
