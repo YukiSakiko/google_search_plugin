@@ -11,6 +11,7 @@ import unittest
 
 from plugins.google_search_plugin.config import EnginesSection, SearchBackendSection
 from plugins.google_search_plugin.pipelines.engine_chain import EngineChain, SearchResponse
+from plugins.google_search_plugin.pipelines.llm_runner import LLMCallError
 from plugins.google_search_plugin.pipelines.search_pipeline import SearchPipeline
 from plugins.google_search_plugin.search_engines.base import SearchResult
 from plugins.google_search_plugin.search_engines.registry import EngineSpec
@@ -55,7 +56,6 @@ def _pipeline(
     )
     fetcher = SimpleNamespace(
         fetch_batch=AsyncMock(return_value=results),
-        integrate_inline_content=Mock(),
     )
     llm = SimpleNamespace(generate=AsyncMock(return_value="Model-generated summary"))
     pipeline = SearchPipeline(
@@ -124,11 +124,9 @@ class DirectSearchPipelineTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("First line\nSecond line", answer)
                     self.assertIn("Abstract fallback", answer)
                     self.assertIn("Snippet fallback", answer)
-                    self.assertNotIn("Previous Tavily answer", answer)
                     self.assertNotIn("Model-generated summary", answer)
                     engines.search_with_fallback.assert_awaited_once_with("Original question", 7, tavily_topic=None)
                     fetcher.fetch_batch.assert_not_awaited()
-                    fetcher.integrate_inline_content.assert_not_called()
                     llm.generate.assert_not_awaited()
 
     async def test_no_results_returns_the_existing_message_without_processing(self) -> None:
@@ -137,7 +135,6 @@ class DirectSearchPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Original question", answer)
         self.assertIn("没有找到", answer)
         fetcher.fetch_batch.assert_not_awaited()
-        fetcher.integrate_inline_content.assert_not_called()
         llm.generate.assert_not_awaited()
 
     async def test_direct_output_applies_per_result_content_limit_only_when_positive(self) -> None:
@@ -201,7 +198,7 @@ class DirectSearchPipelineTests(unittest.IsolatedAsyncioTestCase):
         )
         options = {f"{name}_enabled": name == "webz" for name in _ENGINE_NAMES}
         chain = EngineChain(EnginesSection(**options, webz_api_keys=["fixture-only-token"]), backend)
-        fetcher = SimpleNamespace(fetch_batch=AsyncMock(), integrate_inline_content=Mock())
+        fetcher = SimpleNamespace(fetch_batch=AsyncMock())
         llm = SimpleNamespace(generate=AsyncMock())
         pipeline = SearchPipeline(
             backend_cfg=backend, engine_chain=chain, content_fetcher=fetcher, llm_runner=llm
@@ -212,7 +209,6 @@ class DirectSearchPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(session.post.call_count, 1)
         self.assertEqual(session.post.call_args.kwargs["json"]["k"], 1)
         fetcher.fetch_batch.assert_not_awaited()
-        fetcher.integrate_inline_content.assert_not_called()
         llm.generate.assert_not_awaited()
 
     async def test_deepseek_summary_still_returns_directly_with_external_references(self) -> None:
@@ -224,10 +220,9 @@ class DirectSearchPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(source.title, answer)
         self.assertIn(source.url, answer)
         fetcher.fetch_batch.assert_not_awaited()
-        fetcher.integrate_inline_content.assert_not_called()
         llm.generate.assert_not_awaited()
 
-    async def test_tavily_keeps_inline_integration_and_existing_summary_path(self) -> None:
+    async def test_tavily_includes_inline_answer_in_summary_without_fetching_sources(self) -> None:
         results = [_result("Tavily Summary", url="", rank=-1, abstract="Inline answer", content="Inline answer"), _result()]
         pipeline, engines, fetcher, llm = _pipeline("tavily", results)
         answer = await pipeline.run("Original question", bot_name="Test bot", tavily_topic_override="general")
@@ -241,7 +236,7 @@ class DirectSearchPipelineTests(unittest.IsolatedAsyncioTestCase):
         for engine_name in ("bing", "you"):
             for fetch_content in (False, True):
                 with self.subTest(engine=engine_name, fetch_content=fetch_content):
-                    results = [_result()]
+                    results = [_result(content="")]
                     pipeline, _, fetcher, llm = _pipeline(engine_name, results, fetch_content=fetch_content)
                     self.assertEqual(
                         await pipeline.run("Original question", bot_name="Test bot"),
@@ -251,8 +246,48 @@ class DirectSearchPipelineTests(unittest.IsolatedAsyncioTestCase):
                         fetcher.fetch_batch.assert_awaited_once_with(results, last_success_engine=engine_name)
                     else:
                         fetcher.fetch_batch.assert_not_awaited()
-                    fetcher.integrate_inline_content.assert_not_called()
                     llm.generate.assert_awaited_once()
+
+    async def test_you_livecrawl_text_is_available_without_another_request(self) -> None:
+        for enabled in (False, True):
+            with self.subTest(fetch_content=enabled):
+                live = _result(content="A fact from livecrawl")
+                pipeline, _, fetcher, llm = _pipeline("you", [live], fetch_content=enabled)
+                await pipeline.run("original", bot_name="bot")
+                self.assertIn(live.content, llm.generate.await_args.args[0])
+                fetcher.fetch_batch.assert_not_awaited()
+
+    async def test_crawl_only_missing_bodies_in_first_five_and_keep_result_order(self) -> None:
+        results = [_result(f"Item {i}", url=f"https://example.com/{i}", content="") for i in range(7)]
+        results[1].content = "A supplied body"
+        pipeline, _, fetcher, llm = _pipeline("you", results)
+
+        async def add_content(missing, **_):
+            for item in missing:
+                item.content = f"Fetched {item.title}"
+            return missing
+
+        fetcher.fetch_batch.side_effect = add_content
+        await pipeline.run("original", bot_name="bot")
+        fetcher.fetch_batch.assert_awaited_once_with(
+            [results[0], *results[2:5]], last_success_engine="you"
+        )
+        prompt = llm.generate.await_args.args[0]
+        self.assertIn("Fetched Item 4", prompt)
+        self.assertIn("A supplied body", prompt)
+        self.assertLess(prompt.index("Item 1"), prompt.index("Item 2"))
+        self.assertIn("Item 6", prompt)
+
+    async def test_empty_or_failed_llm_uses_links_without_returning_private_body(self) -> None:
+        for response in ("", "  ", LLMCallError("redacted failure")):
+            with self.subTest(response=type(response).__name__):
+                result = _result(content="private body")
+                pipeline, _, _, llm = _pipeline("bing", [result])
+                llm.generate.side_effect = [response]
+                answer = await pipeline.run("original", bot_name="bot")
+                self.assertIn(result.url, answer)
+                self.assertNotIn("private body", answer)
+                self.assertNotIn("redacted failure", answer)
 
 
 class NewEngineFallbackTests(unittest.IsolatedAsyncioTestCase):

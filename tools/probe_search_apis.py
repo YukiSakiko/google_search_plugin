@@ -43,7 +43,6 @@ async def probe(provider: str, key: str, args: argparse.Namespace) -> dict:
     chain = EngineChain(engines, backend)
     fetcher = Mock()
     fetcher.fetch_batch = AsyncMock(side_effect=AssertionError("Unexpected local crawl"))
-    fetcher.integrate_inline_content = Mock(side_effect=AssertionError("Unexpected inline integration"))
     llm = Mock()
     llm.generate = AsyncMock(side_effect=AssertionError("Unexpected local LLM call"))
     pipeline = SearchPipeline(backend_cfg=backend, engine_chain=chain, content_fetcher=fetcher, llm_runner=llm)

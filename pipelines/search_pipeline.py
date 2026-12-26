@@ -8,8 +8,10 @@ LLM 查询重写。工具调用结果由 host 的 maisaka.reasoning_engine 自�
 from __future__ import annotations
 
 import logging
+from itertools import islice
 from typing import TYPE_CHECKING, Optional
 
+from ..core.urls import is_http_url
 from ..search_engines.registry import ENGINE_SPECS
 from .llm_runner import LLMCallError
 from .prompts import build_summarize_prompt, format_results_for_prompt
@@ -92,25 +94,20 @@ class SearchPipeline:
         if last_engine == "deepseek" and response.inline_answer:
             logger.info("DeepSeek 服务端已生成完整解答，直接返回并跳过本地 LLM 二次总结")
             answer = response.inline_answer.strip()
-            # 提取真实外部网页引用链接 (仅保留 rank >= 0 且协议合法的真实外部网页，杜绝合成条目与内部端点泄漏)
-            external_links = [
-                f"{idx}. [{r.title}]({r.url})"
-                for idx, r in enumerate(
-                    (r for r in results if r.rank >= 0 and r.url and r.url.startswith(("http://", "https://"))),
-                    start=1,
-                )
-            ]
+            sources = (r for r in results if r.rank >= 0 and is_http_url(r.url))
+            external_links = [f"{idx}. [{r.title}]({r.url})" for idx, r in enumerate(islice(sources, 8), start=1)]
             if external_links:
-                answer += "\n\n【参考来源】：\n" + "\n".join(external_links[:8])
+                answer += "\n\n【参考来源】：\n" + "\n".join(external_links)
             return answer
 
-        if last_engine == "tavily":
-            self._fetcher.integrate_inline_content(results, None, engine_name="Tavily")
-        elif self._backend.fetch_content:
-            results = await self._fetcher.fetch_batch(results, last_success_engine=last_engine)
+        if last_engine != "tavily" and self._backend.fetch_content:
+            # 只为前五个来源补正文，保留 You 已提供的 livecrawl 内容和原始排名。
+            missing = [r for r in results[:5] if r.url and not r.content.strip()]
+            if missing:
+                await self._fetcher.fetch_batch(missing, last_success_engine=last_engine)
 
         # ---- 3. summarize prompt ---- #
-        formatted = format_results_for_prompt(results)
+        formatted = format_results_for_prompt(results, max_content_length=self._backend.max_content_length)
         summarize_prompt = build_summarize_prompt(
             bot_name=bot_name,
             question=question,
@@ -119,13 +116,14 @@ class SearchPipeline:
         logger.info("调用 LLM 对搜索结果进行总结")
         try:
             final_answer = await self._llm.generate(summarize_prompt)
-        except LLMCallError as exc:
-            logger.warning("summarize LLM 调用失败: %s", exc)
-            # 不回显抓取到的 abstract(可能含 PII / 边栏文字),只列搜索引擎元数据
-            # (title + url 是公开的搜索结果索引信息,泄漏风险低)
-            links = "\n".join(f"- {r.title}: {r.url}" for r in results if r.title and r.url)
-            if links:
-                return f"已找到相关结果,但总结服务暂时不可用,可手动查看:\n\n{links}"
-            return "搜索服务暂时不可用,请稍后再试。"
+        except LLMCallError:
+            logger.warning("搜索结果总结失败，返回来源链接")
+            final_answer = ""
+        if final_answer and final_answer.strip():
+            return final_answer.strip()
 
-        return final_answer
+        # 抓取的正文可能含个人信息，降级时只展示搜索引擎返回的来源。
+        links = "\n".join(f"- {r.title}: {r.url}" for r in results if r.title and is_http_url(r.url))
+        if links:
+            return f"已找到相关结果，但总结服务暂时不可用，可手动查看：\n\n{links}"
+        return "搜索服务暂时不可用，请稍后再试。"
