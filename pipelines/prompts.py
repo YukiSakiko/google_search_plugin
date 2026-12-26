@@ -38,7 +38,7 @@ def build_url_summarize_prompt(*, bot_name: str, url: str, content: str) -> str:
     return _bounded_prompt(header, (content or "")[:8000], "\n\n[你的总结]")
 
 
-def format_results_for_prompt(results: list[SearchResult]) -> str:
+def format_results_for_prompt(results: list[SearchResult], *, max_content_length: int | None = None) -> str:
     """为后续来源预留空间，前面短条目未用完的字数留给后面的正文。"""
     sections: list[str] = []
     remaining = _RESULT_BUDGET
@@ -51,7 +51,10 @@ def format_results_for_prompt(results: list[SearchResult]) -> str:
         if result.url and len(result.url) + len(header) < budget // 2:
             header += f" {result.url}"
         body = result.content or result.abstract or result.snippet
-        section = header + "\n" + body[: max(0, budget - len(header) - 1)]
+        available = max(0, budget - len(header) - 1)
+        if max_content_length is not None and max_content_length > 0:
+            available = min(available, max_content_length)
+        section = header + "\n" + body[:available]
         sections.append(section.rstrip())
         remaining -= len(sections[-1]) + 2
     return "\n\n".join(sections)

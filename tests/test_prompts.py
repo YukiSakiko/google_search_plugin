@@ -21,6 +21,9 @@ class PromptTests(unittest.TestCase):
         self.assertIn("use abstract", sources)
         self.assertIn("use snippet", sources)
         self.assertNotIn("\nabstract", sources)
+        self.assertEqual(
+            format_results_for_prompt(items[:1], max_content_length=5), "1. One https://example.com\nfirst"
+        )
         prompt = build_summarize_prompt(bot_name="Bot", question="multi\nline", formatted_results=sources)
         self.assertIn("\n[搜索问题]\nmulti\nline", prompt)
         self.assertNotIn("\n        [", prompt)
