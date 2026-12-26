@@ -42,6 +42,7 @@ async def _retire(old: PluginRuntime, keep: PluginRuntime | None = None) -> None
 
 class GoogleSearchPlugin(SearchTools, LensWidgets, MaiBotPlugin):
     config_model = GoogleSearchPluginConfig
+    config_reload_subscriptions = ("bot", "model")
 
     def __init__(self) -> None:
         super().__init__()
@@ -101,9 +102,10 @@ class GoogleSearchPlugin(SearchTools, LensWidgets, MaiBotPlugin):
             old = self._runtime
             if old is None:
                 return
-            if scope != "plugin":
-                if scope == "global":
-                    old.invalidate_identity()
+            # 当前 Runner 使用 self / bot / model，兼容旧调用方的 plugin / global。
+            if scope not in {"self", "plugin"}:
+                if scope in {"bot", "global", "model"}:
+                    old.invalidate_summaries(reset_name=scope != "model")
                 return
             if self.config != old.config:
                 try:

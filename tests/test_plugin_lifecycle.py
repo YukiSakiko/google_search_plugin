@@ -86,6 +86,24 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.ctx.component.enable_component.assert_awaited_once_with("image_search", "tool")
         self.ctx.component.disable_component.assert_not_awaited()
 
+    async def test_runner_scope_names_apply_new_order_and_invalidate_only_affected_caches(self):
+        self.assertEqual(set(self.plugin.get_config_reload_subscriptions()), {"bot", "model"})
+        runtime = self.plugin._runtime
+        self.assertEqual(await runtime.bot_name(), "Bot")
+        self.ctx.config.get.return_value = "New"
+        runtime.url._cache.put((b"url", ""), "old summary")
+        await self.plugin.on_config_update("model", {}, "test")
+        self.assertIs(self.plugin._runtime, runtime)
+        self.assertFalse(runtime.url._cache)
+        self.assertEqual(await runtime.bot_name(), "Bot")
+        await self.plugin.on_config_update("bot", {}, "test")
+        self.assertEqual(await runtime.bot_name(), "New")
+        self.raw["search_backend"]["engine_order"] = ["webz", "exa"]
+        self.plugin.set_plugin_config(self.raw)
+        await self.plugin.on_config_update("self", self.raw, "test")
+        self.assertIsNot(self.plugin._runtime.chain, runtime.chain)
+        self.assertEqual(self.plugin._runtime.config.search_backend.engine_ids, ["webz", "exa"])
+
     async def test_failed_build_does_not_close_last_healthy_instance(self):
         old = self.plugin._runtime
         old.reverse = SimpleNamespace(aclose=AsyncMock())

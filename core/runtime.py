@@ -194,8 +194,9 @@ class PluginRuntime:
             workers=self.workers,
         )
 
-    def invalidate_identity(self) -> None:
-        self.bot_name.cache.clear()
+    def invalidate_summaries(self, *, reset_name: bool) -> None:
+        if reset_name:
+            self.bot_name.cache.clear()
         for key in ("search", "url"):
             if key in vars(self):
                 vars(self)[key].clear_cache()
