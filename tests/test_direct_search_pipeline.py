@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
@@ -142,13 +141,8 @@ class DirectSearchPipelineTests(unittest.IsolatedAsyncioTestCase):
             await released.wait()
 
         def session_for(key: str) -> MagicMock:
-            response = MagicMock(status=200)
             body = {"answer": f"answer {key}", "results": [{"title": key, "url": f"https://example.com/{key}"}]}
-            response.text = AsyncMock(return_value=json.dumps(body))
-            session = MagicMock()
-            session.__aenter__.return_value = MagicMock()
-            session.__aenter__.return_value.post.return_value.__aenter__.return_value = response
-            return session
+            return session_context(response_context(body))[0]
 
         first = session_for("first")
         first.__aexit__.side_effect = hold_first_exit
