@@ -8,10 +8,10 @@ from __future__ import annotations
 
 import logging
 from typing import TYPE_CHECKING
-from urllib.parse import urlparse
 
 import aiohttp
 
+from ..core.urls import is_http_url as is_url
 from .llm_runner import LLMCallError
 from .prompts import build_url_summarize_prompt
 
@@ -22,20 +22,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def is_url(text: str) -> bool:
-    """检测文本是否为单个有效的 http/https URL。"""
-    if not text:
-        return False
-    candidate = text.strip()
-    if " " in candidate:
-        return False
-    try:
-        parsed = urlparse(candidate)
-    except ValueError:
-        return False
-    if parsed.scheme.lower() not in {"http", "https"}:
-        return False
-    return bool(parsed.netloc)
+__all__ = ["UrlPipeline", "is_url"]
 
 
 class UrlPipeline:
