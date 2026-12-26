@@ -5,33 +5,15 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from datetime import datetime, timezone
 import unittest
-from unittest.mock import AsyncMock, MagicMock, patch
+from datetime import UTC, datetime
+from unittest.mock import patch
 
 from plugins.google_search_plugin.search_engines.webz import WebzEngine
+from provider_http import response_context, session_context
 
 _TOKEN = "fixture-webz-token"
 _ENV_TOKEN = "fixture-env-webz-token"
-
-
-def response_context(body: object = None, status: int = 200, *, raw: str | None = None) -> MagicMock:
-    response = MagicMock()
-    response.status = status
-    response.text = AsyncMock(return_value=json.dumps(body) if raw is None else raw)
-    context = MagicMock()
-    context.__aenter__ = AsyncMock(return_value=response)
-    context.__aexit__ = AsyncMock(return_value=False)
-    return context
-
-
-def session_context(*responses: MagicMock | Exception) -> tuple[MagicMock, MagicMock]:
-    session = MagicMock()
-    session.post.side_effect = responses
-    context = MagicMock()
-    context.__aenter__ = AsyncMock(return_value=session)
-    context.__aexit__ = AsyncMock(return_value=False)
-    return context, session
 
 
 def article(
@@ -81,7 +63,7 @@ class WebzEngineTests(unittest.IsolatedAsyncioTestCase):
                 "tickers": [" nvda ", "NVDA"],
             }
         )
-        fixed = datetime(2026, 11, 24, 15, 0, tzinfo=timezone.utc)
+        fixed = datetime(2026, 11, 24, 15, 0, tzinfo=UTC)
         with (
             patch.dict(os.environ, {"WEBZ_API_TOKEN": _ENV_TOKEN}),
             patch("plugins.google_search_plugin.search_engines.webz.datetime") as clock,
@@ -125,7 +107,7 @@ class WebzEngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(engine.has_api_keys() is False)
         with patch.dict(os.environ, {"WEBZ_API_TOKEN": f"  {_ENV_TOKEN}  "}):
             self.assertTrue(engine.has_api_keys())
-            fixed = datetime(2026, 11, 24, tzinfo=timezone.utc)
+            fixed = datetime(2026, 11, 24, tzinfo=UTC)
             with (
                 patch("plugins.google_search_plugin.search_engines.webz.datetime") as clock,
                 patch("aiohttp.ClientSession", return_value=context),
@@ -136,6 +118,18 @@ class WebzEngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(session.post.call_args.kwargs["json"]["filters"]["published_from"], "2026-11-24")
         self.assertEqual(session.post.call_args.kwargs["json"]["k"], 10)
         self.assertEqual(engine.api_keys, [])
+
+    async def test_exhausted_configured_tokens_do_not_use_the_environment(self) -> None:
+        engine = WebzEngine({"api_keys": [_TOKEN]})
+        context, session = session_context(response_context(status=401))
+        with (
+            patch.dict(os.environ, {"WEBZ_API_TOKEN": _ENV_TOKEN}),
+            patch("aiohttp.ClientSession", return_value=context) as factory,
+        ):
+            self.assertEqual(await engine.search("query", 1), [])
+            self.assertEqual(await engine.search("another", 1), [])
+        session.post.assert_called_once()
+        factory.assert_called_once()
 
     async def test_non_https_endpoint_is_rejected_before_the_token_is_sent(self) -> None:
         for base_url in ("http://api.webz.io", "https://user:secret@api.webz.io", "https://api.webz.io?token=secret"):
@@ -159,7 +153,10 @@ class WebzEngineTests(unittest.IsolatedAsyncioTestCase):
         )
         engine = WebzEngine({"api_keys": ["first-token-1234", "second-token-5678"]})
         with (
-            patch("plugins.google_search_plugin.search_engines.base.random.sample", side_effect=lambda population, k: list(population)),
+            patch(
+                "plugins.google_search_plugin.search_engines.base.random.sample",
+                side_effect=lambda population, k: list(population),
+            ),
             patch("aiohttp.ClientSession", return_value=context),
         ):
             results = await engine.search("query", 2)
@@ -212,16 +209,17 @@ class WebzEngineTests(unittest.IsolatedAsyncioTestCase):
                 session.post.assert_called_once()
 
     async def test_key_scoped_statuses_try_each_configured_token_once_without_using_env(self) -> None:
-        engine = WebzEngine({"api_keys": ["fixture-a", "fixture-a", "fixture-b"]})
         for status in (401, 402, 403, 429):
             with self.subTest(status=status):
+                engine = WebzEngine({"api_keys": ["fixture-a", "fixture-a", "fixture-b"]})
                 ctx, session = session_context(
                     response_context(status=status),
                     response_context(status=status),
                     response_context({"results": [article()]}),
                 )
-                with patch.dict(os.environ, {"WEBZ_API_TOKEN": _ENV_TOKEN}), patch(
-                    "aiohttp.ClientSession", return_value=ctx
+                with (
+                    patch.dict(os.environ, {"WEBZ_API_TOKEN": _ENV_TOKEN}),
+                    patch("aiohttp.ClientSession", return_value=ctx),
                 ):
                     self.assertEqual(await engine.search("query", 1), [])
                 headers = [call.kwargs["headers"]["Authorization"] for call in session.post.call_args_list]
@@ -248,8 +246,7 @@ class WebzEngineTests(unittest.IsolatedAsyncioTestCase):
             return json.dumps({"results": [article()]})
 
         first.__aenter__.side_effect = first_response
-        second = response_context()
-        second.__aenter__.return_value.text.side_effect = second_body
+        second = response_context(reader=second_body)
         context, session = session_context(first, second, response_context({"results": [article()]}))
         engine = WebzEngine({"api_keys": ["fixture-a", "fixture-b", "fixture-c"], "timeout": 10})
         with (
@@ -260,20 +257,21 @@ class WebzEngineTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await engine.search("query", 1), [])
         self.assertEqual(session.post.call_count, 2)
 
-    async def test_nonpositive_timeouts_do_not_set_a_session_or_search_deadline(self) -> None:
+    async def test_nonpositive_timeouts_use_a_finite_deadline(self) -> None:
         async def read_body() -> str:
             await asyncio.sleep(0)
             return json.dumps({"results": [article()]})
 
         for timeout in (0, -1):
             with self.subTest(timeout=timeout):
-                response = response_context()
-                response.__aenter__.return_value.text.side_effect = read_body
-                context, _ = session_context(response)
-                with patch("aiohttp.ClientSession", return_value=context) as factory:
+                context, _ = session_context(response_context(reader=read_body))
+                with (
+                    patch("aiohttp.ClientSession", return_value=context),
+                    patch("asyncio.timeout", wraps=asyncio.timeout) as deadline,
+                ):
                     results = await WebzEngine({"api_keys": [_TOKEN], "timeout": timeout}).search("query", 2)
                 self.assertEqual([r.title for r in results], ["Headline"])
-                self.assertIsNone(factory.call_args.kwargs["timeout"].total)
+                deadline.assert_called_once_with(10)
 
     async def test_external_cancellation_is_not_treated_as_a_failed_key(self) -> None:
         started = asyncio.Event()
@@ -282,8 +280,7 @@ class WebzEngineTests(unittest.IsolatedAsyncioTestCase):
             started.set()
             await asyncio.Future()
 
-        response = response_context()
-        response.__aenter__.return_value.text.side_effect = blocked_body
+        response = response_context(reader=blocked_body)
         context, session = session_context(response, response_context({"results": [article()]}))
         engine = WebzEngine({"api_keys": ["fixture-a", "fixture-b"]})
         with patch("aiohttp.ClientSession", return_value=context):

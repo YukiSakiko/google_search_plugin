@@ -14,6 +14,7 @@ from plugins.google_search_plugin.pipelines.llm_runner import LLMCallError
 from plugins.google_search_plugin.pipelines.search_pipeline import SearchPipeline
 from plugins.google_search_plugin.search_engines.base import SearchResult
 from plugins.google_search_plugin.search_engines.registry import EngineSpec
+from provider_http import response_context, session_context
 
 _ENGINE_NAMES = (
     "deepseek",
@@ -245,21 +246,14 @@ class DirectSearchPipelineTests(unittest.IsolatedAsyncioTestCase):
             "article": {"title": "News", "url": "https://example.com/news", "published_at": published_at},
             "chunk": {"text": text},
         }
-        response = MagicMock(status=200)
-        response.text = AsyncMock(return_value=json.dumps({"results": [row]}))
-        request = MagicMock()
-        request.__aenter__ = AsyncMock(return_value=response)
-        session = MagicMock()
-        session.post.return_value = request
-        session_context = MagicMock()
-        session_context.__aenter__ = AsyncMock(return_value=session)
+        context, session = session_context(response_context({"results": [row]}))
         backend = SearchBackendSection(default_engine="webz", max_results=1, max_content_length=30, fetch_content=True)
         options = {f"{name}_enabled": name == "webz" for name in _ENGINE_NAMES}
         chain = EngineChain(EnginesSection(**options, webz_api_keys=["fixture-only-token"]), backend)
         fetcher = SimpleNamespace(fetch_batch=AsyncMock())
         llm = SimpleNamespace(generate=AsyncMock())
         pipeline = SearchPipeline(backend_cfg=backend, engine_chain=chain, content_fetcher=fetcher, llm_runner=llm)
-        with patch("aiohttp.ClientSession", return_value=session_context):
+        with patch("aiohttp.ClientSession", return_value=context):
             answer = await pipeline.run("recent news", bot_name="Test bot")
         self.assertEqual(answer, f"1. [News](https://example.com/news)\n发布时间：{published_at}\n{text}")
         self.assertEqual(session.post.call_count, 1)
