@@ -26,57 +26,37 @@
     {
       "type": "python_package",
       "name": "aiohttp",
-      "version_spec": ">=3.9.0"
+      "version_spec": ">=3.10.0"
+    },
+    {
+      "type": "python_package",
+      "name": "yarl",
+      "version_spec": ">=1.9.0"
     },
     {
       "type": "python_package",
       "name": "Pillow",
-      "version_spec": ">=10.0.0"
-    },
-    {
-      "type": "python_package",
-      "name": "beautifulsoup4",
-      "version_spec": ">=4.11.0"
-    },
-    {
-      "type": "python_package",
-      "name": "curl_cffi",
-      "version_spec": ">=0.7.0"
+      "version_spec": ">=11.3.0"
     },
     {
       "type": "python_package",
       "name": "lxml",
-      "version_spec": ">=4.9.0"
-    },
-    {
-      "type": "python_package",
-      "name": "readability-lxml",
-      "version_spec": ">=0.8.1"
+      "version_spec": ">=5.4.0"
     },
     {
       "type": "python_package",
       "name": "trafilatura",
-      "version_spec": ">=1.6.0"
+      "version_spec": ">=2.0.0"
     },
     {
       "type": "python_package",
-      "name": "charset-normalizer",
-      "version_spec": ">=3.0.0"
-    },
-    {
-      "type": "python_package",
-      "name": "lxml-html-clean",
-      "version_spec": ">=0.1.0"
-    },
-    {
-      "type": "python_package",
-      "name": "aiohttp-socks",
-      "version_spec": ">=0.8.0"
+      "name": "curl_cffi",
+      "version_spec": ">=0.13.0"
     },
     {
       "type": "python_package",
       "name": "brotli",
-      "version_spec": ">=1.0.0"
+      "version_spec": ">=1.2.0"
     },
     {
       "type": "python_package",
@@ -85,16 +65,14 @@
     },
     {
       "type": "python_package",
-      "name": "httpx",
-      "version_spec": ">=0.25.0"
+      "name": "playwright",
+      "version_spec": ">=1.40.0"
     }
   ],
   "capabilities": [
     "llm.generate",
     "config.get",
     "send.text",
-    "send.image",
-    "send.forward",
     "component.enable",
     "component.disable",
     "maisaka.context.resolve_image"
@@ -107,10 +85,3 @@
   },
   "id": "xxxxx7258.google-search-plugin"
 }
-
-
-
-
-
-
-

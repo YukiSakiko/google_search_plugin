@@ -2,3 +2,4 @@
 maibot-plugin-sdk>=2.24.0,<3
 pytest>=8
 tomlkit>=0.12
+cryptography>=42
