@@ -1,0 +1,107 @@
+import asyncio
+import base64
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from plugins.google_search_plugin.config import ReverseImageSection, SearchBackendSection
+from plugins.google_search_plugin.core import cache
+from plugins.google_search_plugin.pipelines import reverse_image_pipeline as reverse
+from plugins.google_search_plugin.search_engines.reverse_image import ReverseImageMatch, ReverseImageOutput
+
+B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC"
+PNG = base64.b64decode(B64)
+
+
+class ReverseCacheTests(unittest.IsolatedAsyncioTestCase):
+    def pipeline(self, **kwargs):
+        pipe = reverse.ReverseImagePipeline(reverse_cfg=ReverseImageSection(**kwargs), backend_cfg=SearchBackendSection())
+        pipe.search_raw = AsyncMock(return_value=ReverseImageOutput(engine="yandex", tags=["ok"]))
+        pipe.download_image_url = AsyncMock(return_value=PNG)
+        self.addAsyncCleanup(pipe.aclose)
+        return pipe
+
+    async def test_hash_hit_and_ten_parallel_subscribers_require_one_decode(self):
+        pipe = self.pipeline()
+        with patch.object(reverse, "_decode_image", wraps=reverse._decode_image) as decode:
+            replies = await asyncio.gather(*(pipe.run_from_base64(B64, "some-hash") for _ in range(10)))
+            self.assertEqual(len(set(replies)), 1)
+            self.assertEqual(pipe.get_cached_image("some-hash"), replies[0])
+            self.assertEqual(await pipe.run_from_base64("invalid", "some-hash"), replies[0])
+            decode.assert_called_once()
+        pipe.search_raw.assert_awaited_once()
+
+    async def test_url_download_singleflight_and_separate_alias_capacity(self):
+        pipe = self.pipeline()
+        url = "https://example.org/image?signature=test"
+        replies = await asyncio.gather(*(pipe.run(image_url=url) for _ in range(10)))
+        self.assertEqual(len(set(replies)), 1)
+        pipe.download_image_url.assert_awaited_once()
+        pipe.search_raw.assert_awaited_once()
+        self.assertEqual(len(pipe._url_alias_cache), 1)
+        self.assertEqual(len(pipe._image_cache), 1)
+        pipe.clear_cache()
+        self.assertEqual(len(pipe._url_alias_cache) + len(pipe._image_cache), 0)
+
+    async def test_no_engines_or_invalid_base64_rejected_before_search(self):
+        pipe = self.pipeline(google_lens_enabled=False, yandex_enabled=False, bing_enabled=False)
+        with self.assertRaisesRegex(ValueError, "没有启用"):
+            await pipe.run(image_url="https://example.org/image")
+        pipe.download_image_url.assert_not_awaited()
+        pipe = self.pipeline()
+        for image in ("", "##invalid##", B64[:20]):
+            with self.assertRaises(ValueError):
+                await pipe.run_from_base64(image, "x")
+        pipe.search_raw.assert_not_awaited()
+        self.assertIsNone(pipe.get_cached_image("x"))
+
+    async def test_host_namespaces_cannot_overlap_or_poison_byte_cache(self):
+        pipe = self.pipeline()
+        await pipe.run_from_base64(B64, reverse.compute_image_hash(PNG))
+        await pipe.run(image_bytes=PNG)
+        self.assertEqual(pipe.search_raw.await_count, 2)
+
+    async def test_partial_results_retry_quickly_once_then_back_off(self):
+        pipe = self.pipeline()
+        pipe.search_raw.return_value = ReverseImageOutput(
+            engine="google_lens", matches=[ReverseImageMatch("Result", "https://example.org")]
+        )
+        clock = SimpleNamespace(monotonic=MagicMock(return_value=0))
+        with patch.object(cache, "time", clock):
+            for offset, expected in ((0, 1), (15, 2), (30, 2), (74, 2), (75, 3)):
+                clock.monotonic.return_value = offset
+                await pipe.run_from_base64(B64, "sample")
+                self.assertEqual(pipe.search_raw.await_count, expected)
+
+    async def test_failure_does_not_fill_result_or_alias_and_can_be_retried(self):
+        pipe = self.pipeline()
+        pipe.search_raw.side_effect = [
+            ReverseImageOutput(engine="", error="服务暂不可用"),
+            ReverseImageOutput(engine="bing", ai_overview="result"),
+        ]
+        with self.assertRaisesRegex(ValueError, "服务暂不可用"):
+            await pipe.run(image_url="https://example.org/photo")
+        self.assertFalse(pipe._url_alias_cache)
+        self.assertFalse(pipe._image_cache)
+        self.assertIn("result", await pipe.run(image_url="https://example.org/photo"))
+
+    async def test_unload_cancels_loader_and_clears_caches(self):
+        pipe = self.pipeline()
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def hang(**kwargs):
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+
+        pipe.search_raw = hang
+        task = asyncio.create_task(pipe.run_from_base64(B64, "test"))
+        await asyncio.wait_for(started.wait(), 1)
+        await pipe.aclose()
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 1)
+        self.assertTrue(cancelled.is_set())
+        self.assertFalse(pipe._image_cache)

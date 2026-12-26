@@ -96,7 +96,7 @@ class ReverseInputsTests(unittest.IsolatedAsyncioTestCase):
             await pipeline.run(image_bytes=PNG, image_url="https://example.org/image")
         self.assertEqual(pipeline.download_image_url.await_count, 1)
         pipeline.search_raw.assert_not_awaited()
-        self.assertFalse(pipeline._cache)
+        self.assertFalse(pipeline._image_cache)
         self.assertEqual(verify_image_data(PNG), "image/png")
         with self.assertRaises(ValueError):
             verify_image_data(PNG[:20])
@@ -150,7 +150,7 @@ class ReverseInputsTests(unittest.IsolatedAsyncioTestCase):
                 pipeline.download_image_url = AsyncMock(return_value=PNG)
                 pipeline.search_raw = AsyncMock(return_value=ReverseImageOutput(engine="bing", ai_overview="ok"))
                 clock = SimpleNamespace(monotonic=MagicMock(return_value=0))
-                with patch(f"{ReverseImagePipeline.__module__}.time", clock):
+                with patch("plugins.google_search_plugin.core.cache.time", clock):
                     await pipeline.run(image_url="https://example.org/a")
                     clock.monotonic.return_value = 1
                     await pipeline.run(image_url="https://example.org/a")

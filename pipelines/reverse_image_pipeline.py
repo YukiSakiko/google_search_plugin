@@ -10,13 +10,16 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import logging
 import time
-from collections import OrderedDict
 from collections.abc import Awaitable
+from contextvars import ContextVar
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
+from ..core.cache import AsyncTTLCache
 from ..core.image_media import prepare_upload
 from ..core.workers import run_worker
 from ..search_engines.reverse_image import (
@@ -42,13 +45,34 @@ logger = logging.getLogger(__name__)
 
 _MAX_CACHE_ENTRIES = 128
 _URL_CACHE_MAX_SECONDS = 60
-_LENS_LINKS_ONLY_CACHE_SECONDS = 15
+_LINKS_ONLY_RETRIES = (15, 60, 120, 240, 480, 600)
 _DEFAULT_PROFILE_DIR = Path(__file__).resolve().parent.parent / ".google_lens_profile"
 
 
 class _CacheEntry(NamedTuple):
     text: str
-    expires_at: float
+    engine: str
+    ttl: int
+
+
+def _decode_image(data: str) -> bytes:
+    if not data or len(data) > (MAX_IMAGE_BYTES + 2) // 3 * 4:
+        raise ValueError("图片为空或超过 15 MiB")
+    try:
+        return base64.b64decode(data, validate=True)
+    except (binascii.Error, ValueError):
+        raise ValueError("图片数据无效") from None
+
+
+def _prepare(data: str | bytes) -> bytes:
+    raw = _decode_image(data) if isinstance(data, str) else data
+    if not raw or len(raw) > MAX_IMAGE_BYTES:
+        raise ValueError("图片为空或超过 15 MiB")
+    return prepare_upload(raw)
+
+
+def _host_key(image_hash: str) -> str:
+    return "host:" + compute_image_hash(image_hash.strip().encode())
 
 
 def _lens_links_only(output: ReverseImageOutput) -> bool:
@@ -202,8 +226,18 @@ class ReverseImagePipeline:
             workers=workers,
         )
 
-        self._cache: OrderedDict[str, _CacheEntry] = OrderedDict()
-        self.last_engine: str = ""
+        self._image_cache = AsyncTTLCache[str, _CacheEntry](
+            maxsize=_MAX_CACHE_ENTRIES, max_inflight=4, max_weight=4_000_000, weigh=lambda entry: len(entry.text),
+        )
+        self._url_alias_cache = AsyncTTLCache[str, str](maxsize=_MAX_CACHE_ENTRIES, ttl=_URL_CACHE_MAX_SECONDS)
+        self._url_flights = AsyncTTLCache[str, _CacheEntry](maxsize=0, max_inflight=4)
+        self._retry_counts = AsyncTTLCache[str, int](maxsize=_MAX_CACHE_ENTRIES, ttl=1200)
+        self._last_engine = ContextVar[str]("reverse_image_engine", default="")
+        self._slots = asyncio.Semaphore(4)
+
+    @property
+    def last_engine(self) -> str:
+        return self._last_engine.get()
 
     @staticmethod
     def _normalize_hl(lang: str) -> str:
@@ -213,26 +247,21 @@ class ReverseImagePipeline:
             return f"{primary.strip().lower()}-{region.strip().upper()}"
         return cleaned or "zh-CN"
 
-    def _get_cached(self, cache_key: str) -> _CacheEntry | None:
-        entry = self._cache.get(cache_key)
-        if entry is None:
+    def get_cached_image(self, image_hash: str) -> str | None:
+        """宿主二进制标识独立命名，命中时不读取或解码 base64 正文。"""
+        if not image_hash.strip() or self._cfg.cache_ttl_seconds <= 0:
             return None
-        if time.monotonic() >= entry.expires_at or self._cfg.cache_ttl_seconds <= 0:
-            self._cache.pop(cache_key, None)
-            return None
-        self._cache.move_to_end(cache_key)
-        return entry
+        entry = self._image_cache.get(_host_key(image_hash))
+        return self._result(entry) if entry else None
 
-    def _set_cached(self, cache_key: str, entry: _CacheEntry, *, max_age: int | None = None) -> None:
-        if not cache_key:
-            return
-        if max_age is not None:
-            # A URL alias must not keep the original image result alive past its expiry.
-            entry = _CacheEntry(entry.text, min(entry.expires_at, time.monotonic() + max_age))
-        self._cache[cache_key] = entry
-        self._cache.move_to_end(cache_key)
-        while len(self._cache) > _MAX_CACHE_ENTRIES:
-            self._cache.popitem(last=False)
+    def _result(self, entry: _CacheEntry) -> str:
+        self._last_engine.set(entry.engine)
+        return entry.text
+
+    def clear_cache(self) -> None:
+        self._image_cache.clear()
+        self._url_alias_cache.clear()
+        self._retry_counts.clear()
 
     async def download_image_url(self, image_url: str) -> bytes:
         response = await fetch_public_resource(
@@ -274,7 +303,7 @@ class ReverseImagePipeline:
                 "google_lens", lens_limit, self.google_lens.search(image_bytes=image_bytes, max_results=max_results)
             )
             if lens_out.has_useful_data:
-                self.last_engine = "google_lens"
+                self._last_engine.set("google_lens")
                 return lens_out
             if lens_out.error:
                 errors.append(f"Google Lens: {lens_out.error}")
@@ -292,7 +321,7 @@ class ReverseImagePipeline:
             if yandex_out.uploaded_image_url and not shared_image_url:
                 shared_image_url = yandex_out.uploaded_image_url
             if yandex_out.has_useful_data and len(yandex_out.matches) >= 3:
-                self.last_engine = "yandex"
+                self._last_engine.set("yandex")
                 return yandex_out
             if yandex_out.error:
                 errors.append(f"Yandex: {yandex_out.error}")
@@ -321,7 +350,7 @@ class ReverseImagePipeline:
 
         if combined_matches or tags:
             merged_engine = "+".join(engines_used)
-            self.last_engine = merged_engine
+            self._last_engine.set(merged_engine)
             return ReverseImageOutput(
                 engine=merged_engine,
                 matches=deduplicate_matches(combined_matches, max_results),
@@ -329,7 +358,7 @@ class ReverseImagePipeline:
                 uploaded_image_url=shared_image_url,
             )
 
-        self.last_engine = ""
+        self._last_engine.set("")
         if attempted == 0:
             message = "没有可用于该图片的识图引擎。"
             if self.bing.enabled and not shared_image_url:
@@ -337,55 +366,97 @@ class ReverseImagePipeline:
             return ReverseImageOutput(engine="", error=message)
         return ReverseImageOutput(engine="", error="；".join(errors) if len(errors) == attempted else "")
 
+    def _check_enabled(self) -> None:
+        self._last_engine.set("")
+        if not any(engine.enabled for engine in (self.google_lens, self.yandex, self.bing)):
+            raise ValueError("没有启用的识图引擎。")
+
+    async def _search_cached(
+        self, key: str, data: str | bytes, image_url: str = "",
+    ) -> _CacheEntry:
+        async def load() -> _CacheEntry:
+            nonlocal data
+            async with self._slots:
+                upload = await run_worker(_prepare, data, workers=self._workers)
+                data = b""
+                output = await self.search_raw(image_bytes=upload, image_url=image_url)
+                del upload
+                if not output.has_useful_data:
+                    if output.error:
+                        raise ValueError(output.error)
+                    return _CacheEntry("已完成以图搜图，但没有找到关联网页或识别信息。", "", 0)
+
+                await self._enrich_with_content_fetcher(output)
+                text = format_reverse_image_output(
+                    output, max_content_length=min(self._backend.max_content_length or 800, 1200),
+                )
+                ttl = self._cfg.cache_ttl_seconds
+                if ttl > 0 and _lens_links_only(output):
+                    attempts = self._retry_counts.get(key) or 0
+                    ttl = min(ttl, _LINKS_ONLY_RETRIES[attempts])
+                    self._retry_counts.put(key, min(attempts + 1, len(_LINKS_ONLY_RETRIES) - 1))
+                else:
+                    self._retry_counts.pop(key)
+                return _CacheEntry(text, output.engine, ttl)
+
+        return await self._image_cache.get_or_create(key, load, ttl=lambda entry: entry.ttl)
+
+    async def run_from_base64(self, raw_b64: str, image_hash: str = "") -> str:
+        """有宿主标识时合并解码、校验和远程搜索。"""
+        self._check_enabled()
+        if image_hash.strip():
+            request = self._search_cached(_host_key(image_hash), raw_b64)
+            del raw_b64
+            return self._result(await request)
+        async with self._slots:
+            raw = await run_worker(_decode_image, raw_b64, workers=self._workers)
+        del raw_b64
+        return await self.run(image_bytes=raw)
+
+    async def _search_url(self, url: str) -> _CacheEntry:
+        alias = compute_image_hash(url.encode())
+        key = self._url_alias_cache.get(alias)
+        if key and (entry := self._image_cache.get(key)):
+            return entry
+
+        async def load() -> _CacheEntry:
+            async with self._slots:
+                image = await self.download_image_url(url)
+                if not image or len(image) > MAX_IMAGE_BYTES:
+                    raise ValueError("图片为空或超过 15 MiB")
+                digest = await run_worker(compute_image_hash, image, workers=self._workers)
+            key = "image:" + digest
+            request = self._search_cached(key, image, url)
+            del image
+            entry = await request
+            if entry.ttl > 0:
+                self._url_alias_cache.put(alias, key, ttl=min(_URL_CACHE_MAX_SECONDS, entry.ttl))
+            return entry
+
+        return await self._url_flights.get_or_create(alias, load)
+
     async def run(
-        self,
-        *,
-        image_bytes: bytes | None = None,
-        image_url: str = "",
-        image_hash: str = "",
+        self, *, image_bytes: bytes | None = None, image_url: str = "", image_hash: str = "",
     ) -> str:
-        """执行完整以图搜图并返回可直接交给 Planner 的文本结果。"""
-        cleaned_url = (image_url or "").strip()
+        self._check_enabled()
+        cleaned_url = image_url.strip()
         if image_bytes is not None and cleaned_url:
             raise ValueError("聊天图片和图片链接只能选一个")
-        url_key = ""
         if cleaned_url:
-            url_key = "url:" + compute_image_hash(cleaned_url.encode())
-            cached = self._get_cached(url_key)
-            if cached is not None:
-                logger.info("命中以图搜图链接缓存")
-                return cached.text
-            image_bytes = await self.download_image_url(cleaned_url)
+            return self._result(await self._search_url(cleaned_url))
         if not image_bytes or len(image_bytes) > MAX_IMAGE_BYTES:
             raise ValueError("图片为空或超过 15 MiB")
-        cache_key = "image:" + ((image_hash or "").strip() or compute_image_hash(image_bytes))
-
-        cached = self._get_cached(cache_key)
-        if cached is not None:
-            logger.info("命中以图搜图缓存 (key=%s)", cache_key[:16])
-            self._set_cached(url_key, cached, max_age=_URL_CACHE_MAX_SECONDS)
-            return cached.text
-        image_bytes = await run_worker(prepare_upload, image_bytes, workers=self._workers)
-        output = await self.search_raw(image_bytes=image_bytes, image_url=cleaned_url)
-        if not output.has_useful_data:
-            if output.error:
-                raise ValueError(output.error)
-            return "已完成以图搜图，但没有找到关联网页或识别信息。"
-
-        await self._enrich_with_content_fetcher(output)
-        formatted = format_reverse_image_output(
-            output,
-            max_content_length=min(int(self._backend.max_content_length or 800), 1200),
-        )
-        ttl = self._cfg.cache_ttl_seconds
-        if _lens_links_only(output):
-            ttl = min(ttl, _LENS_LINKS_ONLY_CACHE_SECONDS)
-        if ttl > 0:
-            entry = _CacheEntry(formatted, time.monotonic() + ttl)
-            self._set_cached(cache_key, entry)
-            self._set_cached(url_key, entry, max_age=_URL_CACHE_MAX_SECONDS)
-        return formatted
+        if image_hash.strip():
+            key = _host_key(image_hash)
+        else:
+            key = "image:" + await run_worker(compute_image_hash, image_bytes, workers=self._workers)
+        request = self._search_cached(key, image_bytes)
+        del image_bytes
+        return self._result(await request)
 
     async def aclose(self) -> None:
-        """清理底层浏览器资源。"""
+        await self._url_flights.aclose()
+        await self._image_cache.aclose()
+        await self._url_alias_cache.aclose()
+        await self._retry_counts.aclose()
         await asyncio.gather(self.google_lens.aclose(), self.yandex.aclose(), self.bing.aclose())

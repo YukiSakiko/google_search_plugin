@@ -13,8 +13,8 @@ from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
-from plugins.google_search_plugin.config import GoogleSearchPluginConfig  # noqa: E402
-from plugins.google_search_plugin.plugin import GoogleSearchPlugin  # noqa: E402
+from plugins.google_search_plugin.config import GoogleSearchPluginConfig
+from plugins.google_search_plugin.plugin import GoogleSearchPlugin
 
 PUBLIC_IMAGE = "https://www.python.org/static/community_logos/python-logo.png"
 
@@ -34,7 +34,14 @@ async def measure(args, profile):
     plugin = GoogleSearchPlugin()
     plugin.set_plugin_config(cfg.model_dump())
     plugin._set_context(SimpleNamespace(logger=logging.getLogger("probe")))
-    await plugin.on_load()
+    try:
+        await plugin.on_load()
+        return await _measure_runs(plugin, args, data)
+    finally:
+        await plugin.on_unload()
+
+
+async def _measure_runs(plugin, args, data):
     pipe = plugin._reverse_image_pipeline
     stages = {}
 
@@ -55,46 +62,43 @@ async def measure(args, profile):
     for engine in ("google_lens", "yandex", "bing"):
         observe(getattr(pipe, engine), "search", engine)
     ok = True
-    try:
-        for label in ["cold"] + ["warm"] * args.warm_runs + ["repeat"]:
-            if label == "warm":
-                pipe._cache.clear()
-            stages.clear()
-            reused = pipe.google_lens._context is not None
-            cooling = pipe.google_lens.cooldown_remaining_seconds() > 0
-            start = time.perf_counter()
-            if data is None:
-                result = await plugin.handle_reverse_image_search(image_url=args.url)
-            else:
-                # Start just after the host resolves the chat image; include real engine calls.
-                try:
-                    result = {"content": await pipe.run(image_bytes=data), "success": True}
-                except ValueError as exc:
-                    result = {"content": str(exc), "success": False}
-            elapsed = time.perf_counter() - start
-            body = result.get("content", "")
-            matched = bool(result.get("success")) and "【以图搜图结果】" in body
-            ran_search = any(name in stages for name in ("google_lens", "yandex", "bing"))
-            print(
-                json.dumps(
-                    {
-                        "run": label,
-                        "seconds": round(elapsed, 3),
-                        "stages": stages,
-                        "matched": matched,
-                        "engine": pipe.last_engine if matched else None,
-                        "google_ai_overview": matched and "\n### Google AI 概览\n" in body,
-                        "cache_hit": matched and not ran_search,
-                        "mentions_python": "python" in body.lower(),
-                        "browser_already_open": reused,
-                        "lens_in_cooldown": cooling,
-                    }
-                ),
-                flush=True,
-            )
-            ok = ok and matched
-    finally:
-        await plugin.on_unload()
+    for label in ["cold"] + ["warm"] * args.warm_runs + ["repeat"]:
+        if label == "warm":
+            pipe.clear_cache()
+        stages.clear()
+        reused = pipe.google_lens._context is not None
+        cooling = pipe.google_lens.cooldown_remaining_seconds() > 0
+        start = time.perf_counter()
+        if data is None:
+            result = await plugin.handle_reverse_image_search(image_url=args.url)
+        else:
+            # Start just after the host resolves the chat image; include real engine calls.
+            try:
+                result = {"content": await pipe.run(image_bytes=data), "success": True}
+            except ValueError as exc:
+                result = {"content": str(exc), "success": False}
+        elapsed = time.perf_counter() - start
+        body = result.get("content", "")
+        matched = bool(result.get("success")) and "【以图搜图结果】" in body
+        ran_search = any(name in stages for name in ("google_lens", "yandex", "bing"))
+        print(
+            json.dumps(
+                {
+                    "run": label,
+                    "seconds": round(elapsed, 3),
+                    "stages": stages,
+                    "matched": matched,
+                    "engine": pipe.last_engine if matched else None,
+                    "google_ai_overview": matched and "\n### Google AI 概览\n" in body,
+                    "cache_hit": matched and not ran_search,
+                    "mentions_python": "python" in body.lower(),
+                    "browser_already_open": reused,
+                    "lens_in_cooldown": cooling,
+                }
+            ),
+            flush=True,
+        )
+        ok = ok and matched
     return ok
 
 
@@ -108,5 +112,5 @@ if __name__ == "__main__":
     parser.add_argument("--no-lens", action="store_true", help="Measure the HTTP fallback without contacting Google")
     options = parser.parse_args()
     logging.disable(logging.CRITICAL)
-    with tempfile.TemporaryDirectory(prefix="maibot-lens-probe-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="maibot-lens-probe-", ignore_cleanup_errors=True) as tmp:
         raise SystemExit(0 if asyncio.run(measure(options, tmp)) else 1)

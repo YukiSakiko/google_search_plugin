@@ -41,7 +41,7 @@ class LensOverviewCacheTests(unittest.IsolatedAsyncioTestCase):
             ]
         )
         clock = SimpleNamespace(monotonic=MagicMock(return_value=100.0))
-        with patch.object(reverse, "time", clock):
+        with patch("plugins.google_search_plugin.core.cache.time", clock):
             links = await pipe.run(image_url="https://example.org/a")
             self.assertIn("未读取到 Google AI 概览", links)
             self.assertIn(MATCH.url, links)
@@ -65,7 +65,7 @@ class LensOverviewCacheTests(unittest.IsolatedAsyncioTestCase):
                 pipe = self.make_pipeline(ttl)
                 pipe.search_raw = AsyncMock(return_value=ReverseImageOutput(engine="google_lens", matches=[MATCH]))
                 clock = SimpleNamespace(monotonic=MagicMock(return_value=50.0))
-                with patch.object(reverse, "time", clock):
+                with patch("plugins.google_search_plugin.core.cache.time", clock):
                     await pipe.run(image_url="https://example.org/photo")
                     clock.monotonic.return_value = 50.0 + ttl
                     await pipe.run(image_url="https://example.org/photo")
@@ -76,7 +76,7 @@ class LensOverviewCacheTests(unittest.IsolatedAsyncioTestCase):
         pipe = self.make_pipeline()
         pipe.search_raw = AsyncMock(return_value=ReverseImageOutput(engine="yandex", matches=[MATCH]))
         clock = SimpleNamespace(monotonic=MagicMock(return_value=0.0))
-        with patch.object(reverse, "time", clock):
+        with patch("plugins.google_search_plugin.core.cache.time", clock):
             text = await pipe.run(image_bytes=PNG)
             self.assertNotIn("Google", text)
             clock.monotonic.return_value = 20.0
