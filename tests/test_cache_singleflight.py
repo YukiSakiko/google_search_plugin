@@ -1,0 +1,101 @@
+import asyncio
+import unittest
+from unittest.mock import AsyncMock, patch
+
+from plugins.google_search_plugin.core.cache import AsyncTTLCache
+
+
+class CacheTests(unittest.IsolatedAsyncioTestCase):
+    async def test_coalesces_success_and_propagates_failure_then_retries(self):
+        cache = AsyncTTLCache()
+        load = AsyncMock(side_effect=[OSError("temporary"), "ok"])
+        failed = await asyncio.gather(*(cache.get_or_create("q", load) for _ in range(10)), return_exceptions=True)
+        self.assertTrue(all(isinstance(e, OSError) for e in failed))
+        self.assertEqual(load.await_count, 1)
+        self.assertFalse(cache._inflight)
+        values = await asyncio.gather(*(cache.get_or_create("q", load) for _ in range(10)))
+        self.assertEqual(values, ["ok"] * 10)
+        self.assertEqual(await cache.get_or_create("q", load), "ok")
+        self.assertEqual(load.await_count, 2)
+
+    async def test_cancelling_one_waiter_preserves_the_other(self):
+        cache = AsyncTTLCache()
+        gate = asyncio.Event()
+        load = AsyncMock(side_effect=gate.wait)
+        first = asyncio.create_task(cache.get_or_create("q", load))
+        second = asyncio.create_task(cache.get_or_create("q", load))
+        await asyncio.sleep(0)
+        first.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await first
+        gate.set()
+        self.assertTrue(await second)
+        load.assert_awaited_once()
+
+    async def test_last_cancellation_releases_slot_without_leaving_work(self):
+        cache = AsyncTTLCache(max_inflight=1)
+        entered, stopped = asyncio.Event(), asyncio.Event()
+
+        async def blocked():
+            entered.set()
+            try:
+                await asyncio.Future()
+            finally:
+                stopped.set()
+
+        first = asyncio.create_task(cache.get_or_create("a", blocked))
+        await entered.wait()
+        load = AsyncMock(return_value="b")
+        waiting = [asyncio.create_task(cache.get_or_create("b", load)) for _ in range(4)]
+        await asyncio.sleep(0)
+        load.assert_not_awaited()
+        first.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await first
+        self.assertTrue(stopped.is_set())
+        self.assertEqual(await asyncio.wait_for(asyncio.gather(*waiting), 2), ["b"] * 4)
+        load.assert_awaited_once()
+
+    async def test_close_releases_waiting_and_active_tasks(self):
+        cache = AsyncTTLCache(max_inflight=1)
+        load = asyncio.Event().wait
+        active = asyncio.create_task(cache.get_or_create("a", load))
+        queued = asyncio.create_task(cache.get_or_create("b", load))
+        await asyncio.sleep(0)
+        await cache.aclose()
+        with self.assertRaises(asyncio.CancelledError):
+            await active
+        with self.assertRaises(RuntimeError):
+            await queued
+        self.assertFalse(cache._inflight)
+        await cache.aclose()
+
+    async def test_negative_and_disabled_cache(self):
+        cache = AsyncTTLCache()
+        load = AsyncMock(return_value="")
+        await cache.get_or_create("x", load)
+        self.assertIsNone(cache.get("x"))
+        await cache.get_or_create("x", load, cache_if=lambda v: True, ttl=lambda v: 3)
+        self.assertEqual(cache.get("x"), "")
+        cache.put("x", "not cached", ttl=0)
+        self.assertIsNone(cache.get("x"))
+
+    def test_monotonic_expiry_lru_and_weight_limit(self):
+        cache = AsyncTTLCache(maxsize=2, max_weight=5, weigh=len)
+        with patch("plugins.google_search_plugin.core.cache.time") as clock:
+            clock.monotonic.return_value = 10
+            cache.put("a", "1")
+            cache.put("b", "22", ttl=1)
+            clock.monotonic.return_value = 11
+            cache.put("c", "333")
+            self.assertEqual(cache.get("a"), "1")
+            self.assertIsNone(cache.get("b"))
+            cache.put("d", "4444")
+            self.assertIsNone(cache.get("c"))
+            self.assertEqual(cache.get("a"), "1")
+            cache.put("huge", "123456")
+            self.assertIsNone(cache.get("huge"))
+            clock.monotonic.return_value = 72
+            self.assertIsNone(cache.get("a"))
+            self.assertIsNone(cache.get("d"))
+            self.assertEqual(len(cache), 0)
