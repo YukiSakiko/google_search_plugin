@@ -1,179 +1,169 @@
+"""搜狗网页、跳转和图片结果。"""
+
+from __future__ import annotations
+
+import asyncio
 import json
 import logging
 import re
-from typing import List, Dict, Any, Optional
-from urllib.parse import urlencode
-from bs4 import BeautifulSoup
-from .base import BaseSearchEngine, SearchResult
+import time
+from html import unescape
+from typing import Any
+from urllib.parse import urlencode, urlsplit
+
+from lxml import etree
+
+from ..core.html import parse_html
+from ..core.urls import normalize_url
+from .base import SearchResult, tidy_text
+from .html_base import HtmlSearchEngine, HtmlStatusError, css_class, image_url
 
 logger = logging.getLogger(__name__)
+_BASE = "https://www.sogou.com"
+_LINK_HOSTS = frozenset({"sogou.com", "www.sogou.com", "m.sogou.com"})
+_CARDS = etree.XPath(f"//div[{css_class('vrwrap')} or {css_class('rb')}]")
+_TITLE = etree.XPath("(.//h3//a[@href])[1]")
+_SNIPPET = etree.XPath(f"(.//div[{css_class('fz-mid')} and {css_class('p')}] | .//*[{css_class('txt-box')}]//p)[1]")
+_IMAGES = etree.XPath(f"//*[{css_class('img-box')} or {css_class('pic-box')} or {css_class('pic')}]//img")
+_SOGOU_REDIRECT_RE = re.compile(
+    r"""(?:window\.)?location(?:\.replace\s*\(|\.href\s*=|\s*=)\s*(['"])([^'"\r\n]{1,8192})\1""",
+    re.IGNORECASE,
+)
 
-class SogouEngine(BaseSearchEngine):
-    """搜狗搜索引擎实现"""
 
-    # 图片搜索基础URL常量
-    IMAGE_BASE_URL: str = "https://pic.sogou.com"
+class SogouEngine(HtmlSearchEngine):
+    IMAGE_BASE_URL = "https://pic.sogou.com"
+    _hosts = _LINK_HOSTS | {"pic.sogou.com"}
 
-    base_urls: List[str]
-    s_from: str
-    sst_type: str
-    
-    def __init__(self, config: Optional[Dict[str, Any]] = None) -> None:
+    def __init__(self, config: dict[str, Any] | None = None) -> None:
         super().__init__(config)
-        self.base_urls = ["https://www.sogou.com", "https://m.sogou.com"]
-        self.headers.update({
-            "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
-            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-        })
-        self.s_from = self.config.get("s_from", "input")
-        self.sst_type = self.config.get("sst_type", "normal")
-
-    def _set_selector(self, selector: str) -> str:
-        selectors = {
-            "url": "h3 > a",
-            "title": "h3",
-            "text": "div.fz-mid.p, .txt-box p",
-            "links": "div.results div.vrwrap, div.results div.rb",
-            "next": "",
-        }
-        return selectors.get(selector, "")
+        self.headers["Accept-Language"] = "zh-CN,zh;q=0.9,en;q=0.8"
+        self._redirect_slots = asyncio.Semaphore(6)
+        self._blocked_until = 0.0
 
     async def _get_next_page(self, query: str) -> str:
         params = {
             "query": query,
             "ie": "utf8",
-            "from": self.s_from,
-            "sst_type": self.sst_type,
+            "from": self.config.get("s_from", "input"),
+            "sst_type": self.config.get("sst_type", "normal"),
         }
-        url = f"{self.base_urls[0]}/web?{urlencode(params)}"
-        return await self._get_html(url)
-    
-    async def search(self, query: str, num_results: int) -> List[SearchResult]:
-        results = await super().search(query, num_results)
-        for result in results:
-            if result.url.startswith("/link?"):
-                result.url = self.base_urls[0] + result.url
-                result.url = await self._parse_sogou_redirect(result.url)
+        status, location, html = await self._request_html(f"{_BASE}/web?{urlencode(params)}", follow=False)
+        if status in {403, 429} or urlsplit(location).path.startswith("/captcha"):
+            self._blocked_until = time.monotonic() + 120
+            return ""
+        if status != 200:
+            raise HtmlStatusError(status)
+        return html
+
+    @staticmethod
+    def _parse_page_results(html: str, limit: int) -> list[SearchResult]:
+        root = parse_html(html)
+        if root is None:
+            return []
+        results = []
+        seen = set()
+        for idx, card in enumerate(_CARDS(root)):
+            anchors = _TITLE(card)
+            if not anchors:
+                continue
+            href = anchors[0].get("href", "")
+            url = normalize_url(href, _BASE if href.startswith("/") else "")
+            title = tidy_text(anchors[0].text_content())
+            if not title or not url or url in seen:
+                continue
+            nodes = _SNIPPET(card)
+            snippet = tidy_text(nodes[0].text_content()) if nodes else ""
+            results.append(SearchResult(title, url, snippet, snippet, idx))
+            seen.add(url)
+            if len(results) >= limit:
+                break
         return results
-    
+
     async def _parse_sogou_redirect(self, url: str) -> str:
-        """解析搜狗重定向URL
-        
-        Args:
-            url: 重定向URL
-            
-        Returns:
-            真实URL
-        """
-        html = await self._get_html(url)
-        soup = BeautifulSoup(html, "html.parser")
-        script = soup.find("script")
-        if script:
-            script_text = script.get_text()
-            match = re.search(r'window.location.replace\("(.+?)"\)', script_text)
-            if match:
-                return match.group(1)
-        return url
+        # 只读取搜狗跳转页。外部目标交由正文抓取器在公网检查后访问。
+        status, location, html = await self._request_html(url, follow=False, max_bytes=128 * 1024)
+        if status in {301, 302, 303, 307, 308}:
+            return location if location and not urlsplit(location).path.startswith("/captcha") else url
+        match = _SOGOU_REDIRECT_RE.search(html)
+        if not match:
+            return url
+        target = unescape(match[2].replace(r"\/", "/"))
+        return normalize_url(target, url if target.startswith("/") else "") or url
 
-    async def search_images(self, query: str, num_results: int) -> List[Dict[str, str]]:
-        """执行搜狗图片搜索（国内可直接访问，无需科学上网）
-
-        Args:
-            query: 搜索关键词
-            num_results: 期望的图片数量
-
-        Returns:
-            图片信息字典列表，格式：[{"image": "图片URL", "title": "图片标题", "thumbnail": "缩略图URL"}]
-        """
+    async def _resolve(self, row: SearchResult) -> None:
+        parts = urlsplit(row.url)
+        if parts.hostname not in _LINK_HOSTS or parts.path != "/link" or not parts.query:
+            return
         try:
-            params = {
-                "query": query,
-                "mode": 1,
-                "start": 0,
-                "reqType": "ajax",
-                "reqFrom": "result",
-                "tn": 0
-            }
+            async with self._redirect_slots:
+                row.url = await self._parse_sogou_redirect(parts._replace(scheme="https").geturl())
+        except (ValueError, OSError) as exc:
+            # 原始搜狗地址仍可在浏览器中打开，单个站点超时不应丢掉整页结果。
+            logger.debug("搜狗跳转解析失败，异常类型 %s", type(exc).__name__)
 
-            search_url = f"{self.IMAGE_BASE_URL}/pics?{urlencode(params)}"
-            logger.debug(f"请求搜狗图片搜索URL: {search_url}")
+    async def search(self, query: str, num_results: int) -> list[SearchResult]:
+        if not query.strip() or time.monotonic() < self._blocked_until:
+            return []
+        limit = num_results if num_results > 0 else self.max_results
+        results = []
+        try:
+            async with asyncio.timeout(self.TIMEOUT):
+                html = await self._get_next_page(query.strip())
+                results = await self._parse_in_worker(self._parse_page_results, html, limit)
+                del html
+                await asyncio.gather(*(self._resolve(result) for result in results))
+        except (OSError, ValueError) as exc:
+            if not results and self.config.get("_raise_api_errors"):
+                raise
+            logger.info("搜狗搜索未完全成功，异常类型 %s", type(exc).__name__)
+        unique = {}
+        for result in results:
+            unique.setdefault(result.url, result)
+        return list(unique.values())
 
-            html = await self._get_html(search_url)
-            if not html:
-                logger.warning(f"搜狗图片搜索未获取到响应: {query}")
+    @classmethod
+    def _parse_images(cls, raw: str, query: str, limit: int) -> list[dict[str, str]]:
+        try:
+            data = json.loads(raw)
+        except (ValueError, RecursionError):
+            root = parse_html(raw)
+            if root is None:
                 return []
+            items = (
+                {"pic_url": img.get("data-src") or img.get("src"), "title": img.get("alt")} for img in _IMAGES(root)
+            )
+        else:
+            if not isinstance(data, dict) or not data.get("success") or not isinstance(data.get("items"), list):
+                return []
+            items = data["items"]
+        results = []
+        seen = set()
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            image = image_url(item.get("pic_url") or item.get("picUrl"), cls.IMAGE_BASE_URL)
+            if not image or image in seen:
+                continue
+            seen.add(image)
+            thumb = image_url(item.get("thumb_url") or item.get("thumbUrl"), cls.IMAGE_BASE_URL)
+            title = tidy_text(item.get("title") or item.get("name"))
+            results.append({"image": image, "title": title or query, "thumbnail": thumb or image})
+            if len(results) >= limit:
+                break
+        return results
 
-            results = []
-
-            try:
-                # 尝试解析JSON响应
-                data = json.loads(html)
-                if data.get("success") and "items" in data:
-                    items = data["items"]
-                    for item in items[:num_results]:
-                        try:
-                            pic_url = item.get("pic_url") or item.get("picUrl")
-                            thumb_url = item.get("thumb_url") or item.get("thumbUrl") or pic_url
-                            title = item.get("title") or item.get("name") or query
-
-                            if pic_url:
-                                # 处理相对路径
-                                if pic_url.startswith("//"):
-                                    pic_url = "https:" + pic_url
-
-                                # 规范化缩略图URL，保持与主图一致的规则
-                                if thumb_url and thumb_url.startswith("//"):
-                                    thumb_url = "https:" + thumb_url
-                                # 如果缩略图不是绝对URL，则回退到规范化后的主图URL
-                                if not (thumb_url and thumb_url.startswith(("http://", "https://"))):
-                                    thumb_url = pic_url
-
-                                if pic_url.startswith(("http://", "https://")):
-                                    results.append({
-                                        "image": pic_url,
-                                        "title": title,
-                                        "thumbnail": thumb_url
-                                    })
-                        except Exception as e:
-                            logger.debug(f"解析搜狗图片项失败: {e}")
-                            continue
-
-                    logger.debug(f"搜狗图片搜索JSON解析找到 {len(results)} 张图片: {query}")
-                    return results[:num_results]
-
-            except json.JSONDecodeError:
-                # 如果不是JSON，尝试HTML解析
-                logger.debug("搜狗图片搜索响应不是JSON，尝试HTML解析")
-                soup = BeautifulSoup(html, "html.parser")
-
-                image_elements = soup.select("div.img-box, div.pic-box, a.pic")
-
-                for elem in image_elements[:num_results]:
-                    try:
-                        img_elem = elem.find("img")
-                        if img_elem:
-                            image_url = img_elem.get("src") or img_elem.get("data-src")
-                            if image_url:
-                                # 处理相对路径
-                                if image_url.startswith("//"):
-                                    image_url = "https:" + image_url
-                                elif image_url.startswith("/"):
-                                    image_url = self.IMAGE_BASE_URL + image_url
-
-                                if image_url.startswith(("http://", "https://")):
-                                    title = img_elem.get("alt") or query
-                                    results.append({
-                                        "image": image_url,
-                                        "title": title,
-                                        "thumbnail": image_url
-                                    })
-                    except Exception as e:
-                        logger.debug(f"解析搜狗图片HTML元素失败: {e}")
-                        continue
-
-                logger.debug(f"搜狗图片搜索HTML解析找到 {len(results)} 张图片: {query}")
-                return results[:num_results]
-
-        except Exception as e:
-            logger.error(f"搜狗图片搜索错误: {query} - {e}", exc_info=True)
+    async def search_images(self, query: str, num_results: int) -> list[dict[str, str]]:
+        if not query.strip():
+            return []
+        params = urlencode(
+            {"query": query.strip(), "mode": 1, "start": 0, "reqType": "ajax", "reqFrom": "result", "tn": 0}
+        )
+        limit = num_results if num_results > 0 else self.max_results
+        try:
+            async with asyncio.timeout(self.TIMEOUT):
+                body = await self._get_html(f"{self.IMAGE_BASE_URL}/pics?{params}")
+                return await self._parse_in_worker(self._parse_images, body, query, limit)
+        except (OSError, ValueError) as exc:
+            logger.info("搜狗图片搜索失败，异常类型 %s", type(exc).__name__)
             return []
