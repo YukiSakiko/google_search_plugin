@@ -2,22 +2,16 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import json
-import sys
 import unittest
 
-_PROJECT_ROOT = Path(__file__).resolve().parents[3]
-if str(_PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(_PROJECT_ROOT))
-
-from plugins.google_search_plugin.config import EnginesSection, SearchBackendSection  # noqa: E402
-from plugins.google_search_plugin.pipelines.engine_chain import EngineChain  # noqa: E402
-from plugins.google_search_plugin.pipelines.search_pipeline import SearchPipeline  # noqa: E402
-from plugins.google_search_plugin.search_engines.base import SearchResult  # noqa: E402
+from plugins.google_search_plugin.config import EnginesSection, SearchBackendSection
+from plugins.google_search_plugin.pipelines.engine_chain import EngineChain
+from plugins.google_search_plugin.pipelines.search_pipeline import SearchPipeline
+from plugins.google_search_plugin.search_engines.base import SearchResult
 
 _ENGINE_NAMES = (
     "deepseek",

@@ -6,16 +6,10 @@ import asyncio
 import json
 import os
 from datetime import datetime, timezone
-from pathlib import Path
-import sys
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
-_PLUGIN_ROOT = Path(__file__).resolve().parents[1]
-if str(_PLUGIN_ROOT) not in sys.path:
-    sys.path.insert(0, str(_PLUGIN_ROOT))
-
-from search_engines.webz import WebzEngine  # noqa: E402
+from plugins.google_search_plugin.search_engines.webz import WebzEngine
 
 _TOKEN = "fixture-webz-token"
 _ENV_TOKEN = "fixture-env-webz-token"
@@ -90,7 +84,7 @@ class WebzEngineTests(unittest.IsolatedAsyncioTestCase):
         fixed = datetime(2026, 11, 24, 15, 0, tzinfo=timezone.utc)
         with (
             patch.dict(os.environ, {"WEBZ_API_TOKEN": _ENV_TOKEN}),
-            patch("search_engines.webz.datetime") as clock,
+            patch("plugins.google_search_plugin.search_engines.webz.datetime") as clock,
             patch("aiohttp.ClientSession", return_value=context),
         ):
             clock.now.return_value = fixed
@@ -133,7 +127,7 @@ class WebzEngineTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(engine.has_api_keys())
             fixed = datetime(2026, 11, 24, tzinfo=timezone.utc)
             with (
-                patch("search_engines.webz.datetime") as clock,
+                patch("plugins.google_search_plugin.search_engines.webz.datetime") as clock,
                 patch("aiohttp.ClientSession", return_value=context),
             ):
                 clock.now.return_value = fixed
@@ -165,7 +159,7 @@ class WebzEngineTests(unittest.IsolatedAsyncioTestCase):
         )
         engine = WebzEngine({"api_keys": ["first-token-1234", "second-token-5678"]})
         with (
-            patch("search_engines.base.random.sample", side_effect=lambda population, k: list(population)),
+            patch("plugins.google_search_plugin.search_engines.base.random.sample", side_effect=lambda population, k: list(population)),
             patch("aiohttp.ClientSession", return_value=context),
         ):
             results = await engine.search("query", 2)

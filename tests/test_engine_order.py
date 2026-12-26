@@ -1,16 +1,10 @@
 """Configuration contract for the search-engine list and legacy default."""
 
-from pathlib import Path
-import sys
 import unittest
 
 from pydantic import ValidationError
 
-_HOST_ROOT = Path(__file__).resolve().parents[3]
-if str(_HOST_ROOT) not in sys.path:
-    sys.path.insert(0, str(_HOST_ROOT))
-
-from plugins.google_search_plugin.config import SearchBackendSection  # noqa: E402
+from plugins.google_search_plugin.config import SearchBackendSection
 
 
 class SearchEngineOrderConfigTests(unittest.TestCase):

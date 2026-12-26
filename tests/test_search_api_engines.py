@@ -3,17 +3,11 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
-import sys
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
-_PLUGIN_ROOT = Path(__file__).resolve().parents[1]
-if str(_PLUGIN_ROOT) not in sys.path:
-    sys.path.insert(0, str(_PLUGIN_ROOT))
-
-from search_engines.anysearch import AnySearchEngine  # noqa: E402
-from search_engines.exa import ExaEngine  # noqa: E402
+from plugins.google_search_plugin.search_engines.anysearch import AnySearchEngine
+from plugins.google_search_plugin.search_engines.exa import ExaEngine
 
 
 def response_context(body: object = None, status: int = 200, *, raw: str | None = None) -> MagicMock:
@@ -537,7 +531,7 @@ class SearchApiProtocolTests(unittest.IsolatedAsyncioTestCase):
                 with (
                     patch("aiohttp.ClientSession", return_value=context),
                     self.assertLogs(
-                        "search_engines.anysearch",
+                        "plugins.google_search_plugin.search_engines.anysearch",
                         level="WARNING",
                     ) as captured,
                 ):

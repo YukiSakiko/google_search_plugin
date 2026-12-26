@@ -4,18 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import json
-from pathlib import Path
-import sys
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
-_HOST_ROOT = Path(__file__).resolve().parents[3]
-if str(_HOST_ROOT) not in sys.path:
-    sys.path.insert(0, str(_HOST_ROOT))
-
-from plugins.google_search_plugin.config import EnginesSection, SearchBackendSection  # noqa: E402
-from plugins.google_search_plugin.pipelines.engine_chain import _build_common_cfg, _build_engine_dict  # noqa: E402
-from plugins.google_search_plugin.search_engines.keenable import KeenableEngine  # noqa: E402
+from plugins.google_search_plugin.config import EnginesSection, SearchBackendSection
+from plugins.google_search_plugin.pipelines.engine_chain import _build_common_cfg, _build_engine_dict
+from plugins.google_search_plugin.search_engines.keenable import KeenableEngine
 
 
 def response_context(body: object = None, status: int = 200) -> MagicMock:
