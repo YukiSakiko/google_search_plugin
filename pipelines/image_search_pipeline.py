@@ -1,10 +1,4 @@
-"""图片搜索流水线。
-
-职责:
-- 维护 4 个图片搜索引擎(Bing / Sogou / DuckDuckGo / YouImages)
-- 30 分钟内同 query 不重复发送同一张图片(dedup 缓存)
-- 找到候选 → 下载 → base64,返回给调用方让它决定如何发送
-"""
+"""按序查找图片，短期复用候选链接，成功返回后再记入去重历史。"""
 
 from __future__ import annotations
 
@@ -13,192 +7,182 @@ import logging
 import random
 import time
 from collections import deque
-from typing import TYPE_CHECKING, Literal, Optional
+from contextvars import ContextVar
+from typing import TYPE_CHECKING, Literal
+from weakref import WeakValueDictionary
 
+from ..core.cache import AsyncTTLCache
 from ..core.image_media import encode_image
-from ..search_engines.bing import BingEngine
-from ..search_engines.duckduckgo import DuckDuckGoEngine
-from ..search_engines.sogou import SogouEngine
-from ..search_engines.you import YouImagesEngine
-from .engine_chain import _build_common_cfg, _build_engine_dict
+from ..core.urls import is_http_url
+from ..core.workers import run_worker
+from .engine_chain import EngineChain
 from .public_fetch import MAX_IMAGE_BYTES, fetch_public_resource
 
 if TYPE_CHECKING:
     from ..config import EnginesSection, SearchBackendSection
+    from ..core.http import HttpTransport
+    from ..core.workers import WorkerPool
+    from .public_fetch import PublicFetchPool
 
 logger = logging.getLogger(__name__)
-
-# 状态码:plugin handler 据此决定 user-facing 文案
 ImageSearchStatus = Literal["ok", "no_results", "no_unique", "all_failed"]
+ImageResult = tuple[ImageSearchStatus, str | None, str | None, str]
+_IMAGE_ENGINES = ("you_images", "bing", "sogou", "duckduckgo")
+_REPEAT_WINDOW = 30 * 60
+_SEARCH_BUDGET = 28
 
 
 class ImageSearchPipeline:
-    """图片搜索流水线"""
-
     def __init__(
         self,
         *,
-        engines_cfg: "EnginesSection",
-        backend_cfg: "SearchBackendSection",
+        engines_cfg: EnginesSection,
+        backend_cfg: SearchBackendSection,
+        engine_chain: EngineChain | None = None,
+        transport: HttpTransport | None = None,
+        fetch_pool: PublicFetchPool | None = None,
+        workers: WorkerPool | None = None,
     ) -> None:
-        self._engines_cfg = engines_cfg
-        self._backend_cfg = backend_cfg
+        self._chain = engine_chain or EngineChain(engines_cfg, backend_cfg, transport=transport, workers=workers)
+        self._backend = backend_cfg
+        self._fetch_pool = fetch_pool
+        self._workers = workers
+        self._order = tuple(name for name in _IMAGE_ENGINES if getattr(engines_cfg, f"{name}_enabled"))
+        self._candidates = AsyncTTLCache[tuple[str, str], tuple[str, ...]](
+            maxsize=128, ttl=600, max_inflight=8, max_weight=1_000_000, weigh=lambda urls: sum(map(len, urls))
+        )
+        self._image_history = AsyncTTLCache[str, deque[tuple[str, float]]](maxsize=200, ttl=_REPEAT_WINDOW)
+        self._history_size = min(max(30, backend_cfg.max_results * 3), 150)
+        self._query_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+        self._downloads = asyncio.Semaphore(4)
+        self._decodes = asyncio.Semaphore(2)
+        self._last_engine = ContextVar[str | None]("image_search_engine", default=None)
+        self._closed = False
 
-        common = _build_common_cfg(backend_cfg)
-        self.bing = BingEngine(_build_engine_dict("bing", engines_cfg, common))
-        self.sogou = SogouEngine(_build_engine_dict("sogou", engines_cfg, common))
-        self.duckduckgo = DuckDuckGoEngine(_build_engine_dict("duckduckgo", engines_cfg, common))
-        self.you_images = YouImagesEngine(_build_engine_dict("you_images", engines_cfg, common))
+    @property
+    def last_engine(self) -> str | None:
+        return self._last_engine.get()
 
-        # 30 分钟去重:每个 query 一个 deque,(url, ts)
-        self._image_history: dict[str, deque[tuple[str, float]]] = {}
-        # 单 query 缓存大小:max_results × 3 但下限 30
-        max_results = max(self._backend_cfg.max_results or 0, 0)
-        self._image_history_max_size: int = max(30, max_results * 3) if max_results > 0 else 30
-        self._image_repeat_window_seconds: int = 30 * 60
-        # 顶层 query 数量上限,防止长期运行下 dict 单调增长(每次清理过期 query 时检查)
-        self._max_distinct_queries: int = 200
-        self.last_engine: Optional[str] = None
-
-    def _evict_stale_queries(self, now: float) -> None:
-        """清理 30 分钟内零活跃的 query 条目。
-
-        每条 query 的 deque 内是 (url, ts);ts 都早于窗口 → 整条 query 可丢。
-        """
-        window = self._image_repeat_window_seconds
-        stale = [
-            q
-            for q, hist in self._image_history.items()
-            if not hist or now - hist[-1][1] > window
-        ]
-        for q in stale:
-            self._image_history.pop(q, None)
-        # 顶层兜底:即使没全部过期,如果 query 数超阈值,按最旧 ts 淘汰至阈值
-        if len(self._image_history) > self._max_distinct_queries:
-            sorted_by_age = sorted(
-                self._image_history.items(),
-                key=lambda kv: kv[1][-1][1] if kv[1] else 0.0,
-            )
-            for q, _ in sorted_by_age[: -self._max_distinct_queries]:
-                self._image_history.pop(q, None)
-
-    async def find_unique_image_b64(
-        self,
-        query: str,
-    ) -> tuple[ImageSearchStatus, Optional[str], Optional[str]]:
-        """搜索 + 去重 + 下载 + base64（保留向后兼容签名）。"""
+    async def find_unique_image_b64(self, query: str) -> tuple[ImageSearchStatus, str | None, str | None]:
         status, b64, url, _ = await self.find_unique_image_media(query)
-        return (status, b64, url)
+        return status, b64, url
 
-    async def find_unique_image_media(
-        self,
-        query: str,
-    ) -> tuple[ImageSearchStatus, Optional[str], Optional[str], str]:
-        """搜索 + 去重 + 下载 + base64 + MIME 类型。
+    async def find_unique_image_media(self, query: str) -> ImageResult:
+        self._last_engine.set(None)
+        query = query.strip()
+        if not query:
+            return "no_results", None, None, ""
+        if len(query) > 256:
+            raise ValueError("图片搜索关键词不能超过 256 个字符")
+        try:
+            async with asyncio.timeout(_SEARCH_BUDGET):
+                return await self._find(query)
+        except TimeoutError:
+            return "all_failed", None, None, ""
 
-        Args:
-            query: 关键词
-
-        Returns:
-            ``(status, base64, picked_url, mime_type)``:
-
-            - ``("ok", "<base64>", "<url>", "<mime_type>")`` 找到并下载成功
-            - ``("no_results", None, None, "")`` 所有引擎都没返回结果
-            - ``("no_unique", None, None, "")`` 所有候选都在 30 分钟内发送过
-            - ``("all_failed", None, None, "")`` 候选有,但下载全失败
-        """
-        # ---- 1. 引擎链 fallback 搜索 ---- #
-        image_results = await self._search_with_fallback(query)
-        if not image_results:
-            return ("no_results", None, None, "")
-
-        # ---- 2. 提取 URL + 去重 ---- #
-        image_urls: list[str] = []
-        seen: set[str] = set()
-        for item in image_results:
-            url = item.get("image") if isinstance(item, dict) else None
-            if not url or url in seen:
+    async def _find(self, query: str) -> ImageResult:
+        had_results = tried_download = False
+        attempted: set[str] = set()
+        for name in self._order:
+            if self._closed:
+                break
+            key = (name, query)
+            urls = await self._candidates.get_or_create(key, lambda name=name: self._load_candidates(name, query))
+            if not urls:
                 continue
-            seen.add(url)
-            image_urls.append(url)
-        if not image_urls:
-            return ("no_results", None, None, "")
-
-        history = self._image_history.get(query)
-        if history is None:
-            # 新 query 接入前先清理过期条目,避免长期运行下 dict 单调增长
-            self._evict_stale_queries(time.time())
-            history = deque(maxlen=self._image_history_max_size)
-            self._image_history[query] = history
-
-        now = time.time()
-        recent_urls = {
-            url
-            for url, ts in history
-            if now - ts < self._image_repeat_window_seconds
-        }
-        candidates = [u for u in image_urls if u not in recent_urls]
-        if not candidates:
-            return ("no_unique", None, None, "")
-
-        random.shuffle(candidates)
-
-        # ---- 3. 依次下载 ---- #
-        for url in candidates:
-            try:
-                resource = await fetch_public_resource(
-                    url, proxy=self._backend_cfg.proxy, timeout=10, max_bytes=MAX_IMAGE_BYTES,
-                )
-                b64, mime_type = await asyncio.to_thread(encode_image, resource.body)
-            except (OSError, ValueError) as exc:
-                logger.debug("跳过不可用的候选图片: %s", type(exc).__name__)
-                continue
-            history.append((url, time.time()))
-            return ("ok", b64, url, mime_type)
-        return ("all_failed", None, None, "")
-
-    # ------------------------------------------------------------------ #
-    # 内部:多引擎 fallback 搜索
-    # ------------------------------------------------------------------ #
-
-    async def _search_with_fallback(self, query: str) -> list[dict[str, str]]:
-        """按 YouImages → Bing → Sogou → DuckDuckGo 顺序尝试。"""
-        engines_cfg = self._engines_cfg
-        num_results = self._backend_cfg.max_results
-
-        engines: list[tuple[str, str, object]] = [
-            ("you_images", "You Images", self.you_images),
-            ("bing", "Bing", self.bing),
-            ("sogou", "搜狗", self.sogou),
-            ("duckduckgo", "DuckDuckGo", self.duckduckgo),
-        ]
-
-        for engine_key, display_name, engine in engines:
-            # 引擎启用检查
-            is_enabled = getattr(engines_cfg, f"{engine_key}_enabled", None)
-            if is_enabled is None:
-                # bing / sogou / duckduckgo 默认启用,you_images 默认禁用
-                is_enabled = engine_key != "you_images"
-            if not is_enabled:
-                logger.info("%s 图片搜索已禁用,跳过", display_name)
-                continue
-
-            # YouImages 还需 API key
-            if engine_key == "you_images" and hasattr(engine, "has_api_keys"):
-                if not engine.has_api_keys():
-                    logger.info("%s 未配置 API key,跳过", display_name)
+            had_results = True
+            # 同一查询可合并服务端请求，但选图与确认发送要串行，避免并发返回同一张图。
+            async with self._query_locks.setdefault(query, asyncio.Lock()):
+                history = self._image_history.get(query)
+                now = time.monotonic()
+                while history and now - history[0][1] >= _REPEAT_WINDOW:
+                    history.popleft()
+                recent = {url for url, _ in history or ()}
+                candidates = [url for url in urls if url not in recent and url not in attempted]
+                if not candidates:
                     continue
+                random.shuffle(candidates)
+                tried_download = True
+                selected = candidates[:8]
+                attempted.update(selected)
+                result = await self._race(selected)
+                if result is None:
+                    self._candidates.pop(key)
+                    continue
+                b64, url, mime = result
+                if history is None:
+                    history = deque(maxlen=self._history_size)
+                history.append((url, time.monotonic()))
+                self._image_history.put(query, history)
+                self._last_engine.set(name)
+                return "ok", b64, url, mime
+        if tried_download:
+            return "all_failed", None, None, ""
+        return ("no_unique" if had_results else "no_results"), None, None, ""
 
-            try:
-                logger.info("尝试 %s 搜索图片: %s", display_name, query)
-                image_results = await engine.search_images(query, num_results)  # type: ignore[attr-defined]
-                if image_results:
-                    logger.info("%s 图片搜索成功,找到 %d 张", display_name, len(image_results))
-                    self.last_engine = engine_key
-                    return list(image_results)
-                logger.info("%s 未找到结果,尝试下一个", display_name)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("%s 图片搜索失败: %s", display_name, exc)
-                continue
+    async def _load_candidates(self, name: str, query: str) -> tuple[str, ...]:
+        try:
+            engine = self._chain.get_engine(name)
+            if name == "you_images" and not engine.has_api_keys():
+                return ()
+            async with asyncio.timeout(min(8, self._backend.timeout)):
+                rows = await engine.search_images(query, self._backend.max_results)
+        except Exception as exc:  # noqa: BLE001 - 隔离第三方引擎故障，异常可能含代理凭据。
+            logger.warning("%s 图片搜索失败：%s", name, type(exc).__name__)
+            return ()
+        urls: dict[str, None] = {}
+        for row in rows or ():
+            url = row.get("image") if isinstance(row, dict) else None
+            if isinstance(url, str) and len(url) <= 4096 and is_http_url(url):
+                urls[url] = None
+                if len(urls) >= self._backend.max_results:
+                    break
+        return tuple(urls)
 
-        return []
+    async def _download(self, url: str) -> tuple[str, str, str] | None:
+        try:
+            async with self._downloads:
+                response = await fetch_public_resource(
+                    url, proxy=self._backend.proxy, timeout=min(self._backend.content_timeout, 5),
+                    max_bytes=MAX_IMAGE_BYTES, image_only=True, pool=self._fetch_pool,
+                )
+                async with self._decodes:
+                    encoded, mime = await run_worker(encode_image, response.body, workers=self._workers)
+                return encoded, url, mime
+        except (OSError, ValueError) as exc:
+            logger.debug("跳过不可用的候选图片：%s", type(exc).__name__)
+            return None
+
+    async def _race(self, candidates: list[str]) -> tuple[str, str, str] | None:
+        remaining = deque(candidates)
+        active: set[asyncio.Task[tuple[str, str, str] | None]] = set()
+        limit = 3
+        try:
+            async with asyncio.timeout(12):
+                while active or remaining:
+                    while remaining and len(active) < limit:
+                        active.add(asyncio.create_task(self._download(remaining.popleft())))
+                    done, _ = await asyncio.wait(
+                        active,
+                        timeout=0.5 if remaining and limit == 3 else None,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if not done:
+                        # 三条链接同时卡住时，额外试一张；仍受插件级四路下载上限约束。
+                        limit = 4
+                    for task in done:
+                        active.remove(task)
+                        if result := task.result():
+                            return result
+        except TimeoutError:
+            return None
+        finally:
+            for task in active:
+                task.cancel()
+            await asyncio.gather(*active, return_exceptions=True)
+        return None
+
+    async def aclose(self) -> None:
+        self._closed = True
+        await self._candidates.aclose()
+        await self._image_history.aclose()

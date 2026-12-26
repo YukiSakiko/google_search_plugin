@@ -29,9 +29,11 @@ PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4
 class DownloadTests(unittest.IsolatedAsyncioTestCase):
     async def test_resolution_rejects_mixed_public_and_nonpublic_answers(self):
         records = [(socket.AF_INET, socket.SOCK_STREAM, 0, "", (ip, 443)) for ip in ("1.1.1.1", "127.0.0.1")]
-        with patch.object(asyncio.get_running_loop(), "getaddrinfo", AsyncMock(return_value=records)):
-            with self.assertRaisesRegex(public_fetch.PublicFetchError, "不是公网"):
-                await public_fetch._public_addresses(URL("https://example.org/image"))
+        with (
+            patch.object(asyncio.get_running_loop(), "getaddrinfo", AsyncMock(return_value=records)),
+            self.assertRaisesRegex(public_fetch.PublicFetchError, "不是公网"),
+        ):
+            await public_fetch._public_addresses(URL("https://example.org/image"))
 
     async def test_redirect_revalidated_before_any_followup_request(self):
         target = "https://images.example.org/sample.png"
@@ -117,7 +119,7 @@ class ReverseInputsTests(unittest.IsolatedAsyncioTestCase):
         cfg = GoogleSearchPluginConfig()
         pipeline = ImageSearchPipeline(engines_cfg=cfg.engines, backend_cfg=cfg.search_backend)
         urls = ["https://example.org/a", "https://example.org/b"]
-        pipeline._search_with_fallback = AsyncMock(return_value=[{"image": url} for url in urls])
+        pipeline._chain.get_engine("bing").search_images = AsyncMock(return_value=[{"image": url} for url in urls])
         resources = [
             public_fetch.PublicResource(b"not a picture", "image/jpeg", None),
             public_fetch.PublicResource(PNG, "application/octet-stream", None),
