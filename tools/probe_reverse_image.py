@@ -2,18 +2,25 @@
 
 import argparse
 import asyncio
+import base64
+import hashlib
 import json
 import logging
-import sys
 import tempfile
 import time
 import tomllib
 from pathlib import Path
 from types import SimpleNamespace
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+if __package__:
+    from ._bootstrap import bootstrap_plugin
+else:
+    from _bootstrap import bootstrap_plugin
+
+bootstrap_plugin()
 
 from plugins.google_search_plugin.config import GoogleSearchPluginConfig
+from plugins.google_search_plugin.pipelines.public_fetch import MAX_IMAGE_BYTES
 from plugins.google_search_plugin.plugin import GoogleSearchPlugin
 
 PUBLIC_IMAGE = "https://www.python.org/static/community_logos/python-logo.png"
@@ -21,6 +28,8 @@ PUBLIC_IMAGE = "https://www.python.org/static/community_logos/python-logo.png"
 
 async def measure(args, profile):
     cfg = GoogleSearchPluginConfig()
+    if args.public_file and args.public_file.stat().st_size > MAX_IMAGE_BYTES:
+        raise ValueError("图片超过 15 MiB")
     data = args.public_file.read_bytes() if args.public_file else None
     if args.config:
         # Reuse only transport settings, never the bot's cookies or browser directory.
@@ -33,7 +42,17 @@ async def measure(args, profile):
     cfg.reverse_image.google_lens_enabled = not args.no_lens
     plugin = GoogleSearchPlugin()
     plugin.set_plugin_config(cfg.model_dump())
-    plugin._set_context(SimpleNamespace(logger=logging.getLogger("probe")))
+    # 模拟宿主返回的图片字段；两种输入都从真实 Tool 入口执行。
+    async def resolve_public_file(*_, **kwargs):
+        return {"success": True, "image": {
+            "binary_hash": hashlib.sha256(data).hexdigest(),
+            "binary_data_base64": base64.b64encode(data).decode("ascii"),
+        }}
+
+    plugin._set_context(SimpleNamespace(
+        logger=logging.getLogger("probe"),
+        maisaka=SimpleNamespace(context=SimpleNamespace(resolve_image=resolve_public_file)),
+    ))
     try:
         await plugin.on_load()
         return await _measure_runs(plugin, args, data)
@@ -42,7 +61,7 @@ async def measure(args, profile):
 
 
 async def _measure_runs(plugin, args, data):
-    pipe = plugin._reverse_image_pipeline
+    pipe = plugin._runtime.reverse
     stages = {}
 
     def observe(obj, name, label):
@@ -72,11 +91,7 @@ async def _measure_runs(plugin, args, data):
         if data is None:
             result = await plugin.handle_reverse_image_search(image_url=args.url)
         else:
-            # Start just after the host resolves the chat image; include real engine calls.
-            try:
-                result = {"content": await pipe.run(image_bytes=data), "success": True}
-            except ValueError as exc:
-                result = {"content": str(exc), "success": False}
+            result = await plugin.handle_reverse_image_search(msg_id="public-image", stream_id="probe")
         elapsed = time.perf_counter() - start
         body = result.get("content", "")
         matched = bool(result.get("success")) and "【以图搜图结果】" in body
@@ -108,7 +123,7 @@ if __name__ == "__main__":
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--url", default=PUBLIC_IMAGE, help="Public image that may be sent to search providers")
     source.add_argument("--public-file", type=Path, help="Public image file to upload, skipping URL download")
-    parser.add_argument("--warm-runs", type=int, choices=range(1, 6), default=2)
+    parser.add_argument("--warm-runs", type=int, choices=range(6), default=2)
     parser.add_argument("--no-lens", action="store_true", help="Measure the HTTP fallback without contacting Google")
     options = parser.parse_args()
     logging.disable(logging.CRITICAL)

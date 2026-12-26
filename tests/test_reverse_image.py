@@ -4,16 +4,11 @@ from __future__ import annotations
 
 import base64
 import json
-import sys
 import unittest
 import warnings
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
-
-_PROJECT_ROOT = Path(__file__).resolve().parents[3]
-if str(_PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(_PROJECT_ROOT))
 
 from plugins.google_search_plugin.config import (
     GoogleSearchPluginConfig,
@@ -73,6 +68,7 @@ class Issue56MigrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(img_comp["metadata"].get("invoke_method"), "plugin.invoke_action")
         self.assertFalse(img_comp["metadata"].get("legacy_action", False))
         self.assertFalse(img_comp["metadata"]["enabled"])
+        self.assertEqual(img_comp["metadata"]["timeout_ms"], 30_000)
 
         rev_comp = by_name["reverse_image_search"]
         self.assertEqual(rev_comp["type"], "TOOL")
@@ -92,18 +88,11 @@ class Issue56MigrationTests(unittest.IsolatedAsyncioTestCase):
                 send=SimpleNamespace(image=AsyncMock(), text=AsyncMock()),
             )
         )
-        plugin._engine_chain = object()  # type: ignore[assignment]
-        plugin._content_fetcher = object()  # type: ignore[assignment]
-        plugin._llm_runner = object()  # type: ignore[assignment]
-        plugin._search_pipeline = object()  # type: ignore[assignment]
-        plugin._url_pipeline = object()  # type: ignore[assignment]
-        plugin._translator = object()  # type: ignore[assignment]
-        plugin._reverse_image_pipeline = object()  # type: ignore[assignment]
+        await plugin.on_load()
+        self.addAsyncCleanup(plugin.on_unload)
         b64_png = base64.b64encode(_FAKE_PNG).decode("ascii")
-        plugin._image_pipeline = SimpleNamespace(  # type: ignore[assignment]
-            find_unique_image_media=AsyncMock(
-                return_value=("ok", b64_png, "https://example.com/cat.png", "image/png")
-            )
+        plugin._runtime.images.find_unique_image_media = AsyncMock(
+            return_value=("ok", b64_png, "https://example.com/cat.png", "image/png")
         )
 
         result = await plugin.handle_image_search(query="可爱猫咪")
@@ -322,30 +311,27 @@ class ReverseImagePipelineTests(unittest.IsolatedAsyncioTestCase):
                 maisaka=SimpleNamespace(context=SimpleNamespace(resolve_image=resolve_mock)),
             )
         )
-        plugin._engine_chain = object()  # type: ignore[assignment]
-        plugin._content_fetcher = object()  # type: ignore[assignment]
-        plugin._llm_runner = object()  # type: ignore[assignment]
-        plugin._search_pipeline = object()  # type: ignore[assignment]
-        plugin._url_pipeline = object()  # type: ignore[assignment]
-        plugin._translator = object()  # type: ignore[assignment]
-        plugin._image_pipeline = object()  # type: ignore[assignment]
-        plugin._reverse_image_pipeline = SimpleNamespace(  # type: ignore[assignment]
-            run=AsyncMock(return_value="【以图搜图结果】测试成功"),
-            aclose=AsyncMock(),
-        )
+        await plugin.on_load()
+        self.addAsyncCleanup(plugin.on_unload)
+        pipe = plugin._runtime.reverse
+        pipe.get_cached_image = MagicMock(return_value=None)
+        pipe.run_from_base64 = AsyncMock(return_value="【以图搜图结果】测试成功")
+        close = pipe.aclose = AsyncMock(wraps=pipe.aclose)
 
         res = await plugin.handle_reverse_image_search(msg_id="m42", image_index=1, stream_id="stream-1")
         self.assertTrue(res["success"])
         self.assertEqual(res["content"], "【以图搜图结果】测试成功")
         resolve_mock.assert_awaited_once_with("stream-1", "m42", index=1)
-        plugin._reverse_image_pipeline.run.assert_awaited_once_with(
-            image_bytes=_FAKE_PNG,
-            image_url="",
-            image_hash="abc123",
-        )
-
+        pipe.get_cached_image.assert_called_once_with("abc123")
+        pipe.run_from_base64.assert_awaited_once_with(b64_png, "abc123")
+        pipe.get_cached_image.return_value = "缓存命中"
+        resolve_mock.return_value = {"success": True, "image": {"binary_hash": "abc123"}}
+        hit = await plugin.handle_reverse_image_search(msg_id="m42", image_index=1, stream_id="stream-1")
+        self.assertEqual(hit["content"], "缓存命中")
+        pipe.run_from_base64.assert_awaited_once()
         await plugin.on_unload()
-        plugin._reverse_image_pipeline.aclose.assert_awaited_once()
+        close.assert_awaited_once()
+        self.assertIsNone(plugin._runtime)
 
     def test_format_output_keeps_links_clean(self) -> None:
         out = format_reverse_image_output(
@@ -358,31 +344,27 @@ class ReverseImagePipelineTests(unittest.IsolatedAsyncioTestCase):
 
 
 class GoogleLensWebUIWidgetTests(unittest.IsolatedAsyncioTestCase):
-    def _make_plugin(self, **reverse_overrides: object) -> tuple[GoogleSearchPlugin, GoogleLensReverseEngine]:
+    async def _make_plugin(self, **reverse_overrides: object) -> tuple[GoogleSearchPlugin, GoogleLensReverseEngine]:
         plugin = GoogleSearchPlugin()
         cfg = GoogleSearchPluginConfig(reverse_image=ReverseImageSection(**reverse_overrides))  # type: ignore[arg-type]
         plugin.set_plugin_config(cfg.model_dump())
         plugin._set_context(SimpleNamespace(logger=MagicMock()))  # type: ignore[arg-type]
-        lens = GoogleLensReverseEngine(
-            enabled=cfg.reverse_image.google_lens_enabled,
-            cookies=cfg.reverse_image.google_lens_cookies,
-            profile_dir=cfg.reverse_image.google_lens_profile_dir,
-            default_profile_dir="C:/nonexistent-google-lens-profile-test",
-        )
-        plugin._engine_chain = object()  # type: ignore[assignment]
-        plugin._content_fetcher = object()  # type: ignore[assignment]
-        plugin._llm_runner = object()  # type: ignore[assignment]
-        plugin._search_pipeline = object()  # type: ignore[assignment]
-        plugin._url_pipeline = object()  # type: ignore[assignment]
-        plugin._translator = object()  # type: ignore[assignment]
-        plugin._image_pipeline = object()  # type: ignore[assignment]
-        plugin._reverse_image_pipeline = SimpleNamespace(google_lens=lens, aclose=AsyncMock())  # type: ignore[assignment]
+        await plugin.on_load()
+        self.addAsyncCleanup(plugin.on_unload)
+        lens = plugin._runtime.reverse.google_lens
+        lens.profile_dir = ""
+        lens._default_profile_dir = "C:/nonexistent-google-lens-profile-test"
         return plugin, lens
 
     async def test_webui_config_widgets_schema_and_host_protocol_validation(self) -> None:
-        from src.plugin_runtime.config_widgets import invoke_widget_action, read_widget_snapshot
+        try:
+            from src.plugin_runtime.config_widgets import invoke_widget_action, read_widget_snapshot
+        except ModuleNotFoundError as exc:
+            if exc.name not in {"src", "src.plugin_runtime"}:
+                raise
+            self.skipTest("当前为独立插件仓库，需要 MaiBot 宿主才能验证 WebUI 按钮协议")
 
-        plugin, lens = self._make_plugin(enabled=True, google_lens_enabled=True)
+        plugin, lens = await self._make_plugin(enabled=True, google_lens_enabled=True)
         schema = plugin.get_webui_config_schema(
             plugin_id="xxxxx7258.google-search-plugin",
             plugin_name="google_search",
@@ -438,7 +420,7 @@ class GoogleLensWebUIWidgetTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(snap3.states["google_lens_login_finish"].visible)
 
     async def test_webui_widgets_disabled_and_headless_error_message(self) -> None:
-        plugin, _ = self._make_plugin(enabled=True, google_lens_enabled=False)
+        plugin, _ = await self._make_plugin(enabled=True, google_lens_enabled=False)
         states = await plugin.get_config_widget_state()
         self.assertTrue(states["google_lens_login_start"].disabled)
         self.assertFalse(states["google_lens_login_finish"].visible)

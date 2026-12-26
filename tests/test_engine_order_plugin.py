@@ -85,11 +85,11 @@ class EngineOrderPluginTests(unittest.IsolatedAsyncioTestCase):
         plugin.set_plugin_config(_config({"engine_order": ["bing", "sogou"]}))
         await plugin.on_load()
         try:
-            previous = plugin._engine_chain
+            previous = plugin._runtime.chain
             updated = _config({"default_engine": "bing", "engine_order": [{"engine": "搜狗"}, {"engine": "Bing"}]})
             plugin.set_plugin_config(updated)
             await plugin.on_config_update("plugin", updated, "test")
-            chain = plugin._engine_chain
+            chain = plugin._runtime.chain
             self.assertIsNot(chain, previous)
             attempts = Mock()
             for engine_id in LEGACY_ENGINE_ORDER:

@@ -1,0 +1,201 @@
+import asyncio
+from copy import deepcopy
+from types import SimpleNamespace
+import unittest
+from unittest.mock import AsyncMock, patch
+
+from maibot_sdk import PluginContext
+
+from plugins.google_search_plugin.pipelines.engine_chain import SearchResponse
+from plugins.google_search_plugin.plugin import GoogleSearchPlugin, create_plugin
+from plugins.google_search_plugin.search_engines.base import SearchResult
+
+
+class LifecycleTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.plugin = create_plugin()
+        self.ctx = PluginContext("fixture.search")
+        self.ctx.config.get = AsyncMock(return_value="Bot")
+        self.ctx.component.enable_component = AsyncMock(return_value={"success": True})
+        self.ctx.component.disable_component = AsyncMock(return_value={"success": True})
+        self.plugin._set_context(self.ctx)
+        self.raw = self.plugin.build_default_config()
+        self.plugin.set_plugin_config(self.raw)
+        await self.plugin.on_load()
+        self.addAsyncCleanup(self.plugin.on_unload)
+
+    async def update(self):
+        self.plugin.set_plugin_config(self.raw)
+        await self.plugin.on_config_update("plugin", self.raw, "test")
+
+    async def test_metadata_does_not_initialize_optional_components(self):
+        before = set(vars(self.plugin._runtime))
+        components = {item["name"]: item for item in self.plugin.get_components()}
+        self.assertEqual(
+            set(components),
+            {"web_search", "image_search", "reverse_image_search", "abbreviation_translate", "google_search_status"},
+        )
+        self.assertEqual(components["image_search"]["metadata"]["timeout_ms"], 30_000)
+        self.assertFalse(components["image_search"]["metadata"]["enabled"])
+        self.assertEqual(set(vars(self.plugin._runtime)), before)
+        self.assertNotIn("reverse", before)
+        self.assertNotIn("images", before)
+        self.assertNotIn("translator", before)
+        self.assertFalse(self.plugin._runtime.chain._instances)
+
+    async def test_global_config_invalidation_preserves_lens_and_avoids_component_rpc(self):
+        runtime = self.plugin._runtime
+        runtime.reverse = SimpleNamespace(aclose=AsyncMock())
+        self.assertEqual(await runtime.bot_name(), "Bot")
+        self.assertEqual(await runtime.bot_name(), "Bot")
+        self.assertEqual(self.ctx.config.get.await_count, 1)
+        self.ctx.config.get.return_value = "Renamed"
+        await self.plugin.on_config_update("global", {}, "test")
+        self.assertIs(self.plugin._runtime, runtime)
+        self.assertEqual(await runtime.bot_name(), "Renamed")
+        self.assertEqual(self.ctx.config.get.await_count, 2)
+        runtime.reverse.aclose.assert_not_awaited()
+        self.ctx.component.enable_component.assert_not_awaited()
+        self.ctx.component.disable_component.assert_not_awaited()
+
+    async def test_delta_reload_reuses_unaffected_resources_and_switches_only_changed_tools(self):
+        old = self.plugin._runtime
+        old.reverse = SimpleNamespace(aclose=AsyncMock())
+        old_search = old.search
+        translator = old.translator
+        self.raw["models"]["temperature"] = 0.15
+        await self.update()
+        current = self.plugin._runtime
+        self.assertIsNot(old_search, current.search)
+        self.assertIs(old.reverse, current.reverse)
+        self.assertIs(old.chain, current.chain)
+        self.assertIs(old.fetcher, current.fetcher)
+        self.assertIs(translator, current.translator)
+        self.assertIs(old.transport, current.transport)
+        self.assertIs(old.workers, current.workers)
+        self.assertTrue(old_search._cache._closed)
+        self.assertFalse(translator._cache._closed)
+        self.raw["search_backend"]["engine_order"] = ["exa"]
+        await self.update()
+        self.assertIsNot(self.plugin._runtime.chain, current.chain)
+        self.assertIs(self.plugin._runtime.reverse, old.reverse)
+        old.reverse.aclose.assert_not_awaited()
+        self.raw["actions"]["image_search_enabled"] = True
+        await self.update()
+        await self.update()
+        self.ctx.component.enable_component.assert_awaited_once_with("image_search", "tool")
+        self.ctx.component.disable_component.assert_not_awaited()
+
+    async def test_failed_build_does_not_close_last_healthy_instance(self):
+        old = self.plugin._runtime
+        old.reverse = SimpleNamespace(aclose=AsyncMock())
+        self.raw["reverse_image"]["enabled"] = False
+        with patch.object(self.plugin, "_build_runtime", side_effect=RuntimeError("private-value")):
+            with self.assertLogs(level="ERROR") as logs, self.assertRaises(RuntimeError):
+                await self.update()
+        self.assertNotIn("private-value", str(logs.output))
+        self.assertIs(old, self.plugin._runtime)
+        old.reverse.aclose.assert_not_awaited()
+        await self.update()
+        old.reverse.aclose.assert_awaited_once()
+        self.ctx.component.disable_component.assert_awaited_once_with("reverse_image_search", "tool")
+
+    async def test_concurrent_reload_unload_retires_each_resource_once(self):
+        old = self.plugin._runtime
+        closed, resume = asyncio.Event(), asyncio.Event()
+
+        async def close():
+            closed.set()
+            await resume.wait()
+
+        old.reverse = SimpleNamespace(aclose=AsyncMock(side_effect=close))
+        shared = old.transport.session()
+        self.raw["reverse_image"]["enabled"] = False
+        first = asyncio.create_task(self.update())
+        await asyncio.wait_for(closed.wait(), 2)
+        next_runtime = self.plugin._runtime
+        next_runtime.reverse = SimpleNamespace(aclose=AsyncMock())
+        self.raw["reverse_image"]["enabled"] = True
+        second = asyncio.create_task(self.update())
+        await asyncio.sleep(0)
+        unload = asyncio.create_task(self.plugin.on_unload())
+        resume.set()
+        await asyncio.wait_for(asyncio.gather(first, second, unload), 2)
+        self.assertIsNone(self.plugin._runtime)
+        old.reverse.aclose.assert_awaited_once()
+        next_runtime.reverse.aclose.assert_awaited_once()
+        self.assertTrue(shared.closed)
+        await self.update()
+        self.assertIsNone(self.plugin._runtime)
+        self.assertFalse((await self.plugin.handle_web_search("x"))["success"])
+
+    async def test_unload_drains_request_before_closing_transport(self):
+        runtime = self.plugin._runtime
+        session = runtime.transport.session()
+        started, finish = asyncio.Event(), asyncio.Event()
+
+        async def hold(*args, **kwargs):
+            started.set()
+            await finish.wait()
+            return "done"
+
+        runtime.search = SimpleNamespace(run=hold, aclose=AsyncMock())
+        request = asyncio.create_task(self.plugin.handle_web_search("hello"))
+        await asyncio.wait_for(started.wait(), 2)
+        stop = asyncio.create_task(self.plugin.on_unload())
+        await asyncio.sleep(0)
+        self.assertFalse(session.closed)
+        finish.set()
+        self.assertEqual((await request)["content"], "done")
+        await stop
+        self.assertTrue(session.closed)
+
+    async def test_direct_web_search_never_fetches_bot_name_and_sensitive_urls_are_not_forwarded(self):
+        runtime = self.plugin._runtime
+        runtime.chain.search_with_fallback = AsyncMock(
+            return_value=SearchResponse([SearchResult("Title", "https://example.org/", "snippet")], "exa")
+        )
+        with patch("plugins.google_search_plugin.pipelines.llm_runner.LLMRunner.generate") as llm:
+            first = await self.plugin.handle_web_search(query="abc")
+            second = await self.plugin.handle_web_search(question="abc")
+        self.assertEqual(first, second)
+        self.assertIn("snippet", first["content"])
+        for bad in ("file:///etc/hosts", "https://user:private@example.com", "http://example.com:bad"):
+            response = await self.plugin.handle_web_search(bad)
+            self.assertFalse(response["success"])
+            self.assertNotIn("private", str(response))
+        runtime.chain.search_with_fallback.assert_awaited_once()
+        llm.assert_not_called()
+        self.ctx.config.get.assert_not_awaited()
+
+    async def test_invalid_arguments_and_provider_errors_are_sanitized(self):
+        runtime = self.plugin._runtime
+        runtime.translator = SimpleNamespace(
+            translate=AsyncMock(side_effect=RuntimeError("token-secret")), aclose=AsyncMock()
+        )
+        for bad in ("bad", 0, True, -1, 1.5):
+            result = await self.plugin.handle_abbreviation_translate("abc", max_results=bad)
+            self.assertFalse(result["success"])
+        runtime.translator.translate.assert_not_awaited()
+        with self.assertLogs(level="WARNING") as logs:
+            result = await self.plugin.handle_abbreviation_translate("abc")
+        self.assertFalse(result["success"])
+        self.assertNotIn("token-secret", str(result) + str(logs.output))
+        for arguments in ({"image_index": False}, {"index": True}, {"index": 1.5}):
+            result = await self.plugin.handle_reverse_image_search(msg_id="1", stream_id="s", **arguments)
+            self.assertFalse(result["success"])
+        self.assertNotIn("reverse", vars(runtime))
+
+    async def test_component_refusal_is_retried_on_next_update(self):
+        self.raw["translation"]["enabled"] = False
+        toggle = self.ctx.component.disable_component
+        toggle.side_effect = [False, {"success": True}]
+        await self.update()
+        await self.update()
+        await self.update()
+        self.assertEqual(toggle.await_count, 2)
+
+    def test_config_schema_is_separate_from_runtime_fields(self):
+        config = deepcopy(self.plugin.get_plugin_config_data())
+        self.assertEqual(self.plugin._runtime.config.model_dump(), config)
+        self.assertIsInstance(self.plugin, GoogleSearchPlugin)

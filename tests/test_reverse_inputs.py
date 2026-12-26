@@ -3,15 +3,9 @@
 import asyncio
 import base64
 import socket
-import sys
 import unittest
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
-
-from yarl import URL
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 from plugins.google_search_plugin.config import GoogleSearchPluginConfig, ReverseImageSection, SearchBackendSection
 from plugins.google_search_plugin.pipelines import public_fetch
@@ -22,6 +16,7 @@ from plugins.google_search_plugin.search_engines.reverse_image.base import (
     ReverseImageOutput,
     verify_image_data,
 )
+from yarl import URL
 
 PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC")
 
@@ -105,15 +100,16 @@ class ReverseInputsTests(unittest.IsolatedAsyncioTestCase):
         plugin = GoogleSearchPlugin()
         plugin.set_plugin_config(GoogleSearchPluginConfig().model_dump())
         plugin._set_context(SimpleNamespace(logger=MagicMock()))
-        pipeline = SimpleNamespace(run=AsyncMock(side_effect=ValueError("无法读取图片")))
-        plugin._reverse_image_pipeline = pipeline
-        with patch.object(plugin, "_ensure_pipelines_ready", return_value=True):
-            both = await plugin.handle_reverse_image_search(msg_id="m1", image_url="https://example.org/image")
-            self.assertFalse(both["success"])
-            pipeline.run.assert_not_awaited()
-            failure = await plugin.handle_reverse_image_search(image_url="https://example.org/image")
-            self.assertFalse(failure["success"])
-            self.assertIn("无法读取图片", failure["error"])
+        await plugin.on_load()
+        self.addAsyncCleanup(plugin.on_unload)
+        pipeline = plugin._runtime.reverse
+        pipeline.run = AsyncMock(side_effect=ValueError("无法读取图片"))
+        both = await plugin.handle_reverse_image_search(msg_id="m1", image_url="https://example.org/image")
+        self.assertFalse(both["success"])
+        pipeline.run.assert_not_awaited()
+        failure = await plugin.handle_reverse_image_search(image_url="https://example.org/image")
+        self.assertFalse(failure["success"])
+        self.assertIn("无法读取图片", failure["error"])
 
     async def test_regular_search_skips_non_image_even_with_image_content_type(self):
         cfg = GoogleSearchPluginConfig()
