@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import sys
 import tempfile
 import time
 import unittest
@@ -9,11 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-_ROOT = Path(__file__).resolve().parents[3]
-if str(_ROOT) not in sys.path:
-    sys.path.insert(0, str(_ROOT))
-
-from plugins.google_search_plugin.search_engines.reverse_image.google_lens import GoogleLensReverseEngine  # noqa: E402
+from plugins.google_search_plugin.search_engines.reverse_image.google_lens import GoogleLensReverseEngine
 
 _PNG = b"\x89PNG\r\n\x1a\n" + bytes(32)
 
@@ -55,9 +50,8 @@ class LensLifecycleTests(unittest.IsolatedAsyncioTestCase):
             default = Path(tmp) / "default"
             lens = GoogleLensReverseEngine(default_profile_dir=str(default))
             lens._prepare_profile(default)
-            with patch("shutil.rmtree", side_effect=PermissionError("locked")):
-                with self.assertRaises(PermissionError):
-                    await lens.reset_login_state()
+            with patch("shutil.rmtree", side_effect=PermissionError("locked")), self.assertRaises(PermissionError):
+                await lens.reset_login_state()
             self.assertTrue(default.is_dir())
             self.assertEqual(lens.get_login_snapshot()["state"], "error")
 

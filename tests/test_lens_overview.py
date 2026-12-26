@@ -1,21 +1,14 @@
 from __future__ import annotations
 
 import asyncio
-import sys
 import unittest
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from playwright.async_api import async_playwright
-
-_ROOT = Path(__file__).resolve().parents[3]
-if str(_ROOT) not in sys.path:
-    sys.path.insert(0, str(_ROOT))
-
-from plugins.google_search_plugin.search_engines.reverse_image.google_lens import GoogleLensReverseEngine  # noqa: E402
+from plugins.google_search_plugin.search_engines.reverse_image.google_lens import GoogleLensReverseEngine
 
 
 def _snapshot(*urls: str, overview: str = "") -> SimpleNamespace:

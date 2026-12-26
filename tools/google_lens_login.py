@@ -20,8 +20,14 @@ import tomllib
 from pathlib import Path
 
 _PLUGIN_DIR = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(_PLUGIN_DIR.parents[1]))
-from plugins.google_search_plugin.search_engines.reverse_image.browser_runtime import (  # noqa: E402
+if __package__:
+    from ._bootstrap import bootstrap_plugin
+else:
+    from _bootstrap import bootstrap_plugin
+
+bootstrap_plugin()
+
+from plugins.google_search_plugin.search_engines.reverse_image.browser_runtime import (
     LAUNCH_ARGS,
     candidate_channels,
     default_profile_path,
@@ -29,9 +35,9 @@ from plugins.google_search_plugin.search_engines.reverse_image.browser_runtime i
     prepare_profile_dir,
     remember_login,
 )
-from plugins.google_search_plugin.search_engines.reverse_image.google_lens_auth import (  # noqa: E402
-    headed_launch_error,
+from plugins.google_search_plugin.search_engines.reverse_image.google_lens_auth import (
     has_auth_cookie,
+    headed_launch_error,
 )
 
 _DEFAULT_PROFILE_DIR = default_profile_path(
