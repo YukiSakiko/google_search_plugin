@@ -1,9 +1,12 @@
 """WebUI 展示布局；虚拟分块的 name 始终指向原有 TOML 配置节。"""
 
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
 
 from .config import ENGINE_LABELS
+
+_HIDDEN_FIELDS = frozenset({("search_backend", "default_engine")})
 
 
 @dataclass(frozen=True)
@@ -326,12 +329,13 @@ _HINTS = {
         "这两个引擎都会保留完整片段；想减少返回内容，可调低条数。"
     ),
     "search_backend.fetch_content": "搜索后额外抓取网页正文。关闭可减少请求和延迟，不影响引擎自带的内容或答案。",
-    "search_backend.proxy": "搜索请求和普通网页抓取使用的显式 HTTP/HTTPS 代理；留空不指定代理，部分请求仍可能使用环境代理。并非所有引擎或图片下载都使用此设置。",
-    "search_backend.timeout": "单个搜索请求的超时秒数；多密钥尝试或引擎降级时耗时可能累加，并非整个搜索流程的总超时。",
-    "search_backend.max_content_length": "单页抓取正文及 AnySearch/Exa 直返片段的最大字符数，不是总长度或 Token 数；不限制其他引擎内联内容或 DeepSeek 直接生成的答案。",
+    "search_backend.proxy": "仅支持 HTTP 或 HTTPS 代理，留空时直连。网页和图片下载即使经过代理也会检查目标是否为公网地址。",
+    "search_backend.timeout": "单个引擎的超时秒数。轮换密钥共用这段时间，整个引擎链最多等待设置值的两倍，最长 45 秒。",
+    "search_backend.max_content_length": "单页正文及 AnySearch/Exa 直返片段的字符上限。填 0 保留完整直返片段，网页最多提取五万字。DeepSeek 生成的答案不受此设置影响。",
     "models.model_name": "搜索结果总结使用的宿主模型任务，通常保持 replyer；具体模型由麦麦对应任务的配置决定。",
     "models.temperature": "本地搜索总结的生成温度；不影响 DeepSeek 服务端直接生成的答案。",
     "models.llm_timeout_seconds": "单次本地 LLM 总结调用的超时秒数，并非整个搜索流程的总超时。",
+    "engines.anysearch_enabled": "默认启用。按搜索顺序轮到它时，会向 AnySearch 发送搜索词。未填密钥时使用匿名公共额度。",
     "engines.keenable_enabled": (
         "启用并加入搜索顺序后，轮到 Keenable 时就会向它发送搜索内容。"
         "无论是否填写密钥，服务商默认都会记录搜索内容、搜索结果和 IP 地址。"
@@ -340,13 +344,13 @@ _HINTS = {
     "engines.you_images_enabled": "需账号开通 early access 权限，并在常用设置开启图片搜索；与 You Search、Contents 共用搜索引擎页的 You 密钥列表。",
     "engines.anysearch_params": "可选的 JSON 对象字符串，仅填写对应底层引擎支持的参数；留空不额外传参。",
     "engines.anysearch_zone": "auto 自动选择搜索区域，cn 使用国内区域，intl 使用国际区域；自动模式不向 API 传入区域限制。",
-    "engines.exa_search_type": "auto 自动选择，lite 偏向低延迟，deep-lite 和 deep 用于研究型检索；lite 不支持补充查询或自定义缓存时长、实时抓取超时。",
+    "engines.exa_search_type": "auto 自动选择，lite 优先速度，deep-lite 和 deep 用于研究检索。附加检索词仅适用于后两种模式。",
     "engines.exa_category": "可选的内容分类；company/people 不支持发布时间过滤，people 也不支持排除域名。",
     "engines.exa_include_domains": "仅检索这些域名或 URL 前缀，每项一条；留空不限定来源。",
     "engines.exa_exclude_domains": "排除这些域名或 URL 前缀，每项一条；people 分类不支持此选项。",
     "engines.exa_start_published_date": "可选的 ISO 8601 时间，用于限定最早发布时间；company/people 分类不支持。",
     "engines.exa_end_published_date": "可选的 ISO 8601 时间，用于限定最晚发布时间；company/people 分类不支持。",
-    "engines.exa_additional_queries": "补充检索查询，每项一条；lite 不支持，留空不传。",
+    "engines.exa_additional_queries": "仅 deep-lite 和 deep 支持附加检索词，每行一项，最多 10 项。",
     "engines.exa_highlights_query": "用于提取相关片段的查询；留空使用搜索查询。",
     "engines.exa_highlights_max_characters": "每条结果的相关片段字符上限；0 使用服务端默认值。",
     "engines.exa_text_max_characters": "每条结果的网页正文字符上限；0 使用服务端默认值。",
@@ -359,13 +363,13 @@ _HINTS = {
     "engines.webz_tickers": "相关公司的股票代码，每项一条，例如 NVDA；留空不限。",
     "reverse_image.enabled": "开启后向麦麦暴露 reverse_image_search 工具，用于识别群聊或私聊图片出处、角色与梗图。",
     "reverse_image.google_lens_enabled": "优先使用 Google Lens（准确率最高）；需要可访问 Google 的代理及本机浏览器/Playwright，遇风控会自动降级。",
-    "reverse_image.google_lens_cookies": "适合无桌面环境的 Docker/Linux 服务器部署：粘贴 google.com 登录态 Cookie 字符串；留空则使用本地持久化浏览器目录。",
-    "reverse_image.google_lens_profile_dir": "本地持久化浏览器用户数据目录；桌面端可直接在本页点击「打开浏览器登录 Google」按钮完成登录并长期复用。留空且未填 Cookie 时默认存于插件目录下 .google_lens_profile。",
+    "reverse_image.google_lens_cookies": "无桌面环境时可填写 Google 登录 Cookie。请妥善保存，已有自定义浏览器资料时优先使用该目录。",
+    "reverse_image.google_lens_profile_dir": "桌面端可在此页登录 Google。留空时沿用旧目录，新登录资料保存到宿主分配的插件数据目录。",
     "reverse_image.google_lens_headless": "开启后在后台无界面运行浏览器；本地排障或需要观察页面时可临时关闭。",
     "reverse_image.google_lens_browser_channel": "auto 优先尝试本机 Chrome/Edge 并回退 Playwright 内置 Chromium；Docker 环境可选 chromium。",
     "reverse_image.google_lens_overview_wait_seconds": "如果关联网页先出现，默认最多再等 6 秒。概览一出现就返回；设为 0 则不额外等待。",
-    "reverse_image.yandex_enabled": "纯 HTTP 识图引擎，免 Cookie、免浏览器，二次元角色与原图识别表现好。",
-    "reverse_image.bing_enabled": "必应支持直接搜索图片链接；聊天图片需要先由 Yandex 提供图片链接，才能用必应补充结果。",
+    "reverse_image.yandex_enabled": "用 Yandex 查找相似图片和相关网页，无需登录。",
+    "reverse_image.bing_enabled": "用必应查找相似图片和关联页面。服务未返回对应图片的结果时会跳过。",
     "reverse_image.max_results": "每次以图搜图返回给麦麦的最大关联页面条数。",
     "reverse_image.fetch_content": "开启后会额外抓取前 2 个关联页面的正文片段；默认关闭以加快响应，麦麦可按需再用 web_search 访问具体链接。",
     "reverse_image.cache_ttl_seconds": "相同图片的缓存有效秒数，避免群聊反复发送同一张表情包时重复请求；0 表示关闭缓存。",
@@ -374,7 +378,9 @@ _HINTS = {
 
 def build_config_ui_schema(schema: dict[str, Any]) -> dict[str, Any]:
     """重组 SDK Schema，不修改默认值、字段类型或配置读写路径。"""
+    schema = deepcopy(schema)
     sections: dict[str, Any] = {}
+    mapped: set[tuple[str, str]] = set()
     tabs: list[dict[str, Any]] = []
     for tab_id, (title, section_ids) in _TABS.items():
         tabs.append({"id": tab_id, "title": title, "sections": list(section_ids)})
@@ -383,7 +389,8 @@ def build_config_ui_schema(schema: dict[str, Any]) -> dict[str, Any]:
             source = schema["sections"][spec.source]
             fields: dict[str, Any] = {}
             for order, (field_name, label) in enumerate(spec.fields.items()):
-                field = dict(source["fields"][field_name])
+                field = source["fields"][field_name]
+                mapped.add((spec.source, field_name))
                 path = f"{spec.source}.{field_name}"
                 field.update(
                     label=label,
@@ -409,10 +416,12 @@ def build_config_ui_schema(schema: dict[str, Any]) -> dict[str, Any]:
                     field["placeholder"] = "添加一把 API 密钥"
                     if field_name == "anysearch_api_keys":
                         field["hint"] = "留空可使用 AnySearch 匿名搜索，额度由服务端限制。" + field["hint"]
-                    if field_name == "keenable_api_keys":
+                    elif field_name == "keenable_api_keys":
                         field["hint"] = "留空可使用 Keenable 匿名接口，按 IP 限流。" + field["hint"]
-                    if field_name == "webz_api_keys":
+                    elif field_name == "webz_api_keys":
                         field["hint"] = "留空时使用 WEBZ_API_TOKEN。" + field["hint"]
+                    elif field_name == "you_api_keys":
+                        field["hint"] = "You 搜索、新闻、正文和图片服务共用此列表。" + field["hint"]
                 if section_id == "plugin_info":
                     field["disabled"] = True
                 fields[field_name] = field
@@ -426,4 +435,22 @@ def build_config_ui_schema(schema: dict[str, Any]) -> dict[str, Any]:
                 "order": len(sections),
                 "fields": fields,
             }
+    # 新增了配置字段却尚未设计专属布局时，保留 SDK 原始控件和真实写回路径。
+    for name, source in schema["sections"].items():
+        extra = {
+            key: field
+            for key, field in source["fields"].items()
+            if (name, key) not in mapped and (name, key) not in _HIDDEN_FIELDS
+        }
+        if extra:
+            extra_id = f"{name}_other"
+            sections[extra_id] = {
+                **source,
+                "name": name,
+                "title": "其他设置",
+                "fields": extra,
+                "collapsed": True,
+                "order": len(sections),
+            }
+            tabs[-1]["sections"].append(extra_id)
     return {**schema, "sections": sections, "layout": {"type": "tabs", "tabs": tabs}}

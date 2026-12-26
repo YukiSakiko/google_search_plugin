@@ -14,6 +14,8 @@
 from __future__ import annotations
 
 import base64
+from copy import deepcopy
+from functools import lru_cache
 import logging
 import time
 from typing import Any, ClassVar, Mapping, Optional
@@ -67,7 +69,12 @@ class GoogleSearchPlugin(MaiBotPlugin):
     @classmethod
     def build_config_schema(cls, **plugin_info: str) -> dict[str, Any]:
         """只重组 WebUI 展示；配置模型和 TOML 路径保持不变。"""
-        return build_config_ui_schema(super().build_config_schema(**plugin_info))
+        return deepcopy(cls._config_schema(tuple(sorted(plugin_info.items()))))
+
+    @classmethod
+    @lru_cache(maxsize=8)
+    def _config_schema(cls, info: tuple[tuple[str, str], ...]) -> dict[str, Any]:
+        return build_config_ui_schema(super().build_config_schema(**dict(info)))
 
     async def get_config_widget_state(self) -> dict[str, ConfigWidgetState]:
         """向 WebUI 配置页上报 Google Lens 实时登录状态与可用按钮。"""

@@ -12,6 +12,7 @@ from maibot_sdk.config import generate_plugin_config_schema
 
 from plugins.google_search_plugin.config import GoogleSearchPluginConfig
 from plugins.google_search_plugin.config_ui import build_config_ui_schema
+from plugins.google_search_plugin.plugin import GoogleSearchPlugin
 
 
 class ConfigUiSchemaTests(unittest.TestCase):
@@ -160,6 +161,35 @@ class ConfigUiSchemaTests(unittest.TestCase):
         self.assertEqual(build_config_ui_schema(self.source), self.ui)
         for key in self.source.keys() - {"sections", "layout"}:
             self.assertEqual(self.ui[key], self.source[key])
+
+    def test_widget_mutation_cannot_change_source_or_cached_schema(self) -> None:
+        self.ui["sections"]["anysearch_advanced"]["fields"]["anysearch_zone"]["choices"].clear()
+        self.assertEqual(self.source, self.source_snapshot)
+        first = GoogleSearchPlugin.build_config_schema(plugin_id="search")
+        before = deepcopy(first)
+        order = first["sections"]["search"]["fields"]["engine_order"]
+        order["default"].clear()
+        order["item_fields"]["engine"]["choices"].clear()
+        self.assertEqual(GoogleSearchPlugin.build_config_schema(plugin_id="search"), before)
+
+    def test_extra_fields_remain_editable_without_exposing_hidden_compatibility_fields(self) -> None:
+        new = deepcopy(self.source["sections"]["engines"]["fields"]["google_language"])
+        new["name"] = "new_field"
+        self.source["sections"]["engines"]["fields"]["new_field"] = new
+        layout = build_config_ui_schema(self.source)
+        self.assertIn("engines_other", layout["layout"]["tabs"][-1]["sections"])
+        extra = layout["sections"]["engines_other"]
+        self.assertEqual(extra["name"], "engines")
+        self.assertEqual(extra["fields"], {"new_field": new})
+        self.assertNotIn("search_backend_other", layout["sections"])
+
+    def test_anonymous_search_and_shared_you_key_are_explained_next_to_settings(self) -> None:
+        hint = self.ui["sections"]["anysearch"]["fields"]["anysearch_enabled"]["hint"]
+        for fragment in ("默认启用", "匿名", "发送搜索词"):
+            self.assertIn(fragment, hint)
+        self.assertIn("共用", self.ui["sections"]["you"]["fields"]["you_api_keys"]["hint"])
+        hint = self.ui["sections"]["exa_advanced"]["fields"]["exa_additional_queries"]["hint"]
+        self.assertIn("仅 deep-lite 和 deep", hint)
 
     def test_defaults_types_choices_and_validation_metadata_are_preserved(self) -> None:
         presentation_keys = {"label", "hint", "order", "ui_type", "placeholder", "disabled"}
@@ -334,7 +364,18 @@ class ConfigUiSchemaTests(unittest.TestCase):
         self.assertIn("DeepSeek", length_hint)
 
     def test_engine_card_descriptions_state_use_and_network_without_repeating_setup(self) -> None:
-        for section_id in ("google", "bing", "sogou", "duckduckgo", "tavily", "webz", "anysearch", "exa", "you", "deepseek"):
+        for section_id in (
+            "google",
+            "bing",
+            "sogou",
+            "duckduckgo",
+            "tavily",
+            "webz",
+            "anysearch",
+            "exa",
+            "you",
+            "deepseek",
+        ):
             with self.subTest(section=section_id):
                 description = self.ui["sections"][section_id]["description"]
                 self.assertIn("网络", description)
