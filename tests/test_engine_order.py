@@ -2,12 +2,20 @@
 
 import unittest
 
-from pydantic import ValidationError
-
 from plugins.google_search_plugin.config import SearchBackendSection
+from pydantic import ValidationError
 
 
 class SearchEngineOrderConfigTests(unittest.TestCase):
+    def test_mixed_legacy_ids_and_editor_labels_collapse_to_the_first_position(self) -> None:
+        rows = ["google", {"engine": "You 新闻"}, {"engine": "Google"}, "you", "you_news"]
+        backend = SearchBackendSection.model_validate({"engine_order": rows})
+        self.assertEqual(backend.engine_ids, ["google", "you_news", "you"])
+        self.assertEqual(
+            backend.model_dump()["engine_order"],
+            [{"engine": "Google"}, {"engine": "You 新闻"}, {"engine": "You 搜索"}],
+        )
+
     def test_missing_order_promotes_legacy_default_without_changing_the_other_positions(self) -> None:
         fallback = [
             "deepseek",
