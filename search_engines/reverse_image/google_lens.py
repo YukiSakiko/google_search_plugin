@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import re
 import time
 from collections.abc import Iterator
@@ -46,12 +47,12 @@ from .browser_runtime import (
     remove_owned_profile,
 )
 
+from .google_lens_auth import headed_launch_error, wait_for_login
+
 logger = logging.getLogger(__name__)
 
 _LENS_UPLOAD_URL = "https://lens.google.com/v3/upload"
-_CONSENT_COOKIE = "YES+cb.20220419-08-p0.cs+FX+111"
-_GOOGLE_AUTH_COOKIE_NAMES = frozenset({"SID", "HSID", "SSID", "SAPISID", "__Secure-1PSID", "__Secure-3PSID"})
-_LOGIN_MAX_WAIT_SECONDS = 15 * 60
+_LOGIN_FINISH_TIMEOUT = 5.0
 
 
 @contextmanager
@@ -228,8 +229,6 @@ class GoogleLensReverseEngine:
         self._login_task: Optional[asyncio.Task[None]] = None
         self._login_started_event: Optional[asyncio.Event] = None
         self._login_done_event: Optional[asyncio.Event] = None
-        self._login_playwright: Any = None
-        self._login_context: Any = None
 
     async def _upload_for_vsrid_url(self, context: Any, image_bytes: bytes) -> tuple[str, str]:
         """阶段 1: 通过同一 Playwright 上下文携登录态 Cookie 上传图片，返回 (location_url, error)。"""
@@ -349,23 +348,16 @@ class GoogleLensReverseEngine:
         timer = asyncio.get_running_loop().call_later(self._idle_seconds, expire)
         self._idle_timer = timer
 
+    @property
+    def auth_mode(self) -> Literal["profile", "cookies"]:
+        return "profile" if self.profile_dir else "cookies"
+
     async def _inject_cookies_once(self) -> None:
-        if self._cookies_injected or self._context is None:
+        if self.auth_mode == "profile" or self._cookies_injected or self._context is None:
             return
-        cookies = [
-            {
-                "name": "CONSENT",
-                "value": _CONSENT_COOKIE,
-                "domain": ".google.com",
-                "path": "/",
-            }
-        ]
-        cookies.extend(parse_cookie_header(self.cookies, domain=".google.com"))
+        cookies = parse_cookie_header(self.cookies)
         if cookies:
-            try:
-                await self._context.add_cookies(cookies)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("向 Google Lens 浏览器注入 Cookie 失败: %s", exc)
+            await self._context.add_cookies(cookies)
         self._cookies_injected = True
 
     @staticmethod
@@ -445,7 +437,7 @@ class GoogleLensReverseEngine:
         )
 
     def cooldown_remaining_seconds(self) -> int:
-        remaining = int(self._captcha_cooldown_until - time.time())
+        remaining = math.ceil(self._captcha_cooldown_until - time.monotonic())
         return max(remaining, 0)
 
     def login_target_profile_dir(self) -> str:
@@ -477,6 +469,7 @@ class GoogleLensReverseEngine:
     def get_login_snapshot(self) -> dict[str, Any]:
         return {
             "state": self._login_state,
+            "auth_mode": self.auth_mode,
             "message": self._login_message,
             "active": self.is_login_active(),
             "has_cookies_config": bool(self.cookies),
@@ -512,7 +505,7 @@ class GoogleLensReverseEngine:
                 return
             self._login_state = "starting"
             self._login_message = "正在启动本机浏览器登录窗口..."
-            self._login_started_event = asyncio.Event()
+            self._login_started_event = started = asyncio.Event()
             self._login_done_event = asyncio.Event()
             self._login_task = asyncio.create_task(
                 self._run_interactive_login(target_dir),
@@ -523,100 +516,61 @@ class GoogleLensReverseEngine:
 
         # 短暂等待启动结果（最多 2.5s），让 WebUI 首屏就能看到“窗口已打开”或明确的报错提示
         try:
-            await asyncio.wait_for(self._login_started_event.wait(), timeout=2.5)
+            await asyncio.wait_for(started.wait(), timeout=2.5)
         except TimeoutError:
             pass
 
     async def _run_interactive_login(self, target_dir: str) -> None:
-        detected_auth = False
-        try:
-            session = await self._open_browser(target_dir, headless=False)
-            context = session.context
-            self._login_playwright = session.driver
-            self._login_context = context
-            done_event = self._login_done_event
-            if done_event is not None:
-                context.on("close", lambda *_: done_event.set())
+        done = self._login_done_event or asyncio.Event()
+        started = self._login_started_event or asyncio.Event()
 
-            page = context.pages[0] if context.pages else await context.new_page()
-            try:
-                await page.goto(
-                    f"https://www.google.com/?hl={self.language}",
-                    wait_until="domcontentloaded",
-                    timeout=15000,
-                )
-            except Exception as nav_exc:  # noqa: BLE001
-                logger.warning("Google Lens 登录页首次导航失败（仍保留窗口供手动操作）: %s", nav_exc)
-
+        def ready() -> None:
             self._login_state = "waiting"
-            self._login_message = (
-                "登录窗口已在本机弹出。请在浏览器中登录 Google 账号（可顺手试搜一次）；"
-                "完成后直接关闭该窗口，或点击下方「完成并保存登录态」。"
-            )
-            if self._login_started_event is not None:
-                self._login_started_event.set()
+            self._login_message = "请在浏览器中登录 Google，完成后直接关闭窗口或点击「完成并保存登录态」。"
+            started.set()
 
-            if done_event is not None:
-                try:
-                    await asyncio.wait_for(done_event.wait(), timeout=_LOGIN_MAX_WAIT_SECONDS)
-                except TimeoutError:
-                    logger.info("Google Lens 交互式登录窗口超过 15 分钟未关闭，自动结束会话")
-
+        def saving() -> None:
             self._login_state = "saving"
             self._login_message = "正在保存登录态并关闭窗口..."
+
+        try:
+            session = await self._open_browser(target_dir, headless=False)
             try:
-                cookies = await context.cookies("https://www.google.com")
-                cookie_names = {str(c.get("name") or "") for c in cookies if isinstance(c, dict)}
-                detected_auth = bool(cookie_names & _GOOGLE_AUTH_COOKIE_NAMES)
-            except Exception:
-                detected_auth = False
+                detected = await wait_for_login(session.context, self.language, done, ready, saving)
+            finally:
+                await session.close()
+            if detected:
+                self.profile_dir = target_dir
+                self._captcha_cooldown_until = 0.0
+                self._login_state = "logged_in"
+                self._login_message = "已检测到 Google 账号登录信息并保存至本地目录。"
+            else:
+                self._login_state = "idle"
+                self._login_message = "浏览器窗口已关闭，尚未确认是否已登录 Google 账号。"
         except asyncio.CancelledError:
             self._login_state = "idle"
             self._login_message = "登录会话已取消。"
             raise
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Google Lens WebUI 登录启动失败: %s", exc)
+        except Exception as exc:
+            logger.warning("Google Lens 登录失败：%s", type(exc).__name__)
             self._login_state = "error"
-            self._login_message = self._format_headed_launch_error(exc)
-            if self._login_started_event is not None:
-                self._login_started_event.set()
-            return
+            self._login_message = headed_launch_error(exc)
         finally:
-            ctx_to_close, self._login_context = self._login_context, None
-            pw_to_stop, self._login_playwright = self._login_playwright, None
-            await close_handles(ctx_to_close, None, pw_to_stop)
+            started.set()
+            self._login_task = self._login_done_event = self._login_started_event = None
 
-        # 登录成功后确保搜索端启用该持久化目录并清空风控冷却
-        self.profile_dir = target_dir
-        if detected_auth:
-            self._captcha_cooldown_until = 0.0
-            self._login_state = "logged_in"
-            self._login_message = "已检测到 Google 账号登录信息并保存至本地目录。"
-        else:
-            self._login_state = "idle"
-            self._login_message = "浏览器窗口已关闭，尚未确认是否已登录 Google 账号。"
-
-    @staticmethod
-    def _format_headed_launch_error(exc: Optional[Exception]) -> str:
-        raw = str(exc or "未知错误")
-        low = raw.lower()
-        if any(hint in low for hint in ("missing x server", "no display", "$display", "ozone_platform", "headless")):
-            return (
-                "当前运行环境无图形界面（如 Docker / 无桌面服务器），无法弹出本地登录窗口；"
-                "请在「高级设置 → 以图搜图引擎参数」填写 Google Lens 登录 Cookie，或直接使用免登录的 Yandex + Bing。"
-            )
-        return f"启动本机浏览器失败：{raw}"
+    _format_headed_launch_error = staticmethod(headed_launch_error)
 
     async def finish_interactive_login(self) -> None:
-        """结束交互式登录窗口并将登录态落盘。"""
+        """结束交互式登录；窗口卡住时取消会话并等待其 finally 释放浏览器。"""
         if self._login_done_event is not None:
             self._login_done_event.set()
         task = self._login_task
-        if task is not None and not task.done():
-            try:
-                await asyncio.wait_for(asyncio.shield(task), timeout=5.0)
-            except TimeoutError:
-                pass
+        if task is None or task.done():
+            return
+        if not (await asyncio.wait({task}, timeout=_LOGIN_FINISH_TIMEOUT))[0]:
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
     async def reset_login_state(self) -> None:
         """清除本地持久化目录与风控冷却状态。"""
@@ -625,17 +579,18 @@ class GoogleLensReverseEngine:
                 return
             await self._stop_interactive_login()
             await self._close_search_browser()
+            await self._drain_cleanups()
             self._captcha_cooldown_until = 0.0
             self._login_state = "idle"
             self._login_message = "已重置冷却时间。"
             target_dir = self.login_target_profile_dir()
-            if target_dir and Path(target_dir).exists():
+            if target_dir and await asyncio.to_thread(Path(target_dir).exists):
                 cleanup = asyncio.create_task(asyncio.to_thread(self._remove_owned_profile, Path(target_dir)))
                 try:
                     removed = await finish_cleanup(cleanup)
                 except OSError as exc:
                     self._login_state = "error"
-                    self._login_message = f"未能清除浏览器资料目录：{exc}"
+                    self._login_message = f"未能清除浏览器资料目录：{type(exc).__name__}"
                     raise
                 self._login_message = (
                     "已清除插件创建的浏览器资料并重置冷却时间。"
@@ -643,13 +598,12 @@ class GoogleLensReverseEngine:
                 )
 
     async def _stop_interactive_login(self) -> None:
-        if self._login_done_event is not None:
-            self._login_done_event.set()
-        task, self._login_task = self._login_task, None
-        if task is not None and not task.done():
-            if self._login_state not in {"waiting", "saving"}:
-                task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+        task = self._login_task
+        if task is not None and not task.done() and self._login_state == "starting":
+            task.cancel()
+        await self.finish_interactive_login()
+        # 在刚创建未获得调度时就被取消的任务不会进入 finally。
+        self._login_task = self._login_done_event = self._login_started_event = None
 
     def _unavailable(self) -> Optional[ReverseImageOutput]:
         if self._closed or not self.enabled:
@@ -659,9 +613,7 @@ class GoogleLensReverseEngine:
                 engine="google_lens",
                 error="Google Lens 正在执行 WebUI 交互式登录，暂由备用引擎处理",
             )
-        now = time.time()
-        if self._captcha_cooldown_until > now:
-            remaining = int(self._captcha_cooldown_until - now)
+        if remaining := self.cooldown_remaining_seconds():
             return ReverseImageOutput(
                 engine="google_lens",
                 captcha_triggered=True,
@@ -704,7 +656,7 @@ class GoogleLensReverseEngine:
                     html_head = await page.evaluate("document.documentElement.outerHTML.slice(0, 12000)")
                 if self._is_sorry_page(current_url, html_head):
                     if self.captcha_cooldown_seconds > 0:
-                        self._captcha_cooldown_until = time.time() + self.captcha_cooldown_seconds
+                        self._captcha_cooldown_until = time.monotonic() + self.captcha_cooldown_seconds
                     logger.warning("Google Lens 返回验证码，改用备用引擎")
                     return ReverseImageOutput(
                         engine="google_lens",

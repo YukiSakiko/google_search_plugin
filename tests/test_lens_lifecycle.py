@@ -81,7 +81,7 @@ class LensLifecycleTests(unittest.IsolatedAsyncioTestCase):
             async with lens._lock:
                 pending = asyncio.create_task(lens.search(image_bytes=_PNG))
                 await asyncio.sleep(0)
-                lens._captcha_cooldown_until = time.time() + 60
+                lens._captcha_cooldown_until = time.monotonic() + 60
             self.assertTrue((await pending).captcha_triggered)
             create.assert_not_awaited()
 
@@ -123,7 +123,7 @@ class LensLifecycleTests(unittest.IsolatedAsyncioTestCase):
             (Path(tmp) / "Local State").write_bytes(b"{}")
             lens = GoogleLensReverseEngine(default_profile_dir=tmp)
             context = MagicMock()
-            context.pages = [SimpleNamespace(goto=AsyncMock())]
+            context.pages = [MagicMock(goto=AsyncMock())]
             context.cookies = AsyncMock(return_value=[])
             context.close = AsyncMock()
             pw = SimpleNamespace(
