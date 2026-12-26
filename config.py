@@ -7,6 +7,8 @@
 import json
 from collections.abc import Mapping
 from datetime import datetime
+from pathlib import Path
+from urllib.parse import urlsplit
 from typing import Literal, cast
 
 from pydantic import field_validator, model_validator
@@ -25,7 +27,7 @@ from .config_migration import (
 # Sections
 # ---------------------------------------------------------------------------
 
-PLUGIN_VERSION = "4.2.4"
+PLUGIN_VERSION = json.loads(Path(__file__).with_name("_manifest.json").read_text(encoding="utf-8"))["version"]
 
 _ENGINE_IDS = {label: engine for engine, label in ENGINE_LABELS.items()}
 
@@ -33,9 +35,7 @@ _ENGINE_IDS = {label: engine for engine, label in ENGINE_LABELS.items()}
 class PluginSection(PluginConfigBase):
     """插件基础信息"""
 
-    __ui_label__ = "插件"
     __ui_icon__ = "package"
-    __ui_order__ = 0
 
     name: str = Field(default="google_search", description="插件名称")
     version: str = Field(default=PLUGIN_VERSION, description="插件版本")
@@ -56,9 +56,7 @@ class ModelsSection(PluginConfigBase):
     BaseModel 的元数据属性,不能用作字段名。
     """
 
-    __ui_label__ = "模型"
     __ui_icon__ = "brain"
-    __ui_order__ = 1
 
     model_name: Literal[
         "replyer",
@@ -72,9 +70,11 @@ class ModelsSection(PluginConfigBase):
             "里的 chat 类 task 对齐(replyer/utils/planner/vlm),默认 'replyer'。"
         ),
     )
-    temperature: float = Field(default=0.7, description="模型生成温度")
+    temperature: float = Field(default=0.7, ge=0, le=2, description="模型生成温度")
     llm_timeout_seconds: int = Field(
         default=60,
+        ge=1,
+        le=300,
         description="单次 LLM 调用超时(秒);避免模型卡住时整个搜索 Tool 阻塞",
     )
 
@@ -82,13 +82,11 @@ class ModelsSection(PluginConfigBase):
 class ActionsSection(PluginConfigBase):
     """动作组件开关"""
 
-    __ui_label__ = "动作"
     __ui_icon__ = "zap"
-    __ui_order__ = 2
 
     image_search_enabled: bool = Field(
         default=False,
-        description="是否启用图片搜索功能。支持 Bing、搜狗(国内可直连)和 DuckDuckGo(需翻墙)三个引擎自动降级。",
+        description="按需通过 You Images、Bing、搜狗和 DuckDuckGo 搜索图片，找不到时尝试下一个可用引擎。",
     )
 
 
@@ -113,9 +111,7 @@ class EngineOrderEntry(PluginConfigBase):
 class SearchBackendSection(PluginConfigBase):
     """搜索后端通用参数"""
 
-    __ui_label__ = "搜索后端"
     __ui_icon__ = "globe"
-    __ui_order__ = 3
 
     default_engine: EngineId = Field(default="bing", description="仅用于迁移旧版配置的默认搜索引擎")
     engine_order: list[EngineOrderEntry] = Field(
@@ -123,20 +119,23 @@ class SearchBackendSection(PluginConfigBase):
         description="网页搜索引擎的尝试顺序",
         json_schema_extra={"min_items": 0, "max_items": len(ENGINE_LABELS)},
     )
-    max_results: int = Field(default=15, description="默认返回结果数量")
-    timeout: int = Field(default=20, description="搜索超时时间(秒)")
+    max_results: int = Field(default=15, ge=1, le=100, description="默认返回结果数量")
+    timeout: int = Field(default=20, ge=1, le=120, description="搜索超时时间(秒)")
     proxy: str = Field(
         default="",
         description="HTTP/HTTPS 代理地址,例如 'http://127.0.0.1:7890'。留空表示不走代理。",
     )
     fetch_content: bool = Field(default=True, description="是否抓取网页内容")
-    content_timeout: int = Field(default=10, description="内容抓取超时(秒)")
-    max_content_length: int = Field(default=3000, description="最大内容长度")
+    content_timeout: int = Field(default=10, ge=1, le=60, description="内容抓取超时(秒)")
+    max_content_length: int = Field(
+        default=3000, ge=0, le=50_000, description="单条正文长度。0 表示保留直返片段，抓取网页最多提取五万字。"
+    )
     zhihu_cookies: str = Field(
         default="",
         description="知乎专用抓取使用的 Cookie 字符串;留空则不启用知乎专用抓取。",
     )
     user_agents: list[str] = Field(
+        max_length=32,
         default_factory=lambda: [
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122 Safari/537.36",
@@ -145,6 +144,35 @@ class SearchBackendSection(PluginConfigBase):
         ],
         description="抓取网页时使用的 User-Agent 列表,会从中随机选择。",
     )
+
+    @field_validator("proxy")
+    @classmethod
+    def validate_proxy(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            return ""
+        try:
+            parts = urlsplit(value)
+            if (
+                parts.scheme in {"http", "https"}
+                and parts.hostname
+                and parts.port != 0
+                and parts.path in {"", "/"}
+                and not parts.query
+                and not parts.fragment
+                and not any(c.isspace() for c in value)
+            ):
+                return value
+        except ValueError:
+            pass
+        raise ValueError("请输入有效的 HTTP 或 HTTPS 代理地址")
+
+    @field_validator("user_agents")
+    @classmethod
+    def clean_user_agents(cls, values: list[str]) -> list[str]:
+        if any("\r" in item or "\n" in item or len(item) > 1024 for item in values):
+            raise ValueError("浏览器标识必须是单行文本且不超过 1024 个字符")
+        return list(dict.fromkeys(item.strip() for item in values if item.strip()))
 
     @model_validator(mode="before")
     @classmethod
@@ -169,9 +197,7 @@ class SearchBackendSection(PluginConfigBase):
 class EnginesSection(PluginConfigBase):
     """各搜索引擎的开关与专属参数"""
 
-    __ui_label__ = "引擎"
     __ui_icon__ = "settings"
-    __ui_order__ = 4
 
     # Google
     google_enabled: bool = Field(default=False, description="是否启用 Google 搜索")
@@ -203,6 +229,7 @@ class EnginesSection(PluginConfigBase):
     # Tavily
     tavily_enabled: bool = Field(default=False, description="是否启用 Tavily 搜索")
     tavily_api_keys: list[str] = Field(
+        max_length=50,
         default_factory=list,
         description="Tavily API key 列表，每项一把密钥；单个密钥也填写到列表中，多个密钥随机尝试",
     )
@@ -213,7 +240,7 @@ class EnginesSection(PluginConfigBase):
         default="",
         description=(
             "Tavily topic 参数(general/news);留空表示不传 topic,Tavily 走 general 模式。"
-            "中文电竞/娱乐/社交场景**不建议**指定 news ——Tavily 的 news 索引偏向英文国际"
+            "中文电竞/娱乐/社交场景不建议指定 news ——Tavily 的 news 索引偏向英文国际"
             "体育/政治资讯,中文检索准确率会显著下降。"
         ),
     )
@@ -222,6 +249,7 @@ class EnginesSection(PluginConfigBase):
     # Webz.io News Search
     webz_enabled: bool = Field(default=False, description="是否启用 Webz.io News Search")
     webz_api_keys: list[str] = Field(
+        max_length=50,
         default_factory=list,
         description="Webz API token 列表，每项一把；留空时使用 WEBZ_API_TOKEN，多个密钥随机尝试",
     )
@@ -231,17 +259,21 @@ class EnginesSection(PluginConfigBase):
         le=30,
         description="只返回最近多少天内发布的新闻，0 表示当天，最大 30",
     )
-    webz_language: str = Field(default="", description="文章语言，例如 english；留空时，Webz.io 可能根据搜索内容自动选择语言")
+    webz_language: str = Field(
+        default="", description="文章语言，例如 english；留空时，Webz.io 可能根据搜索内容自动选择语言"
+    )
     webz_country: str = Field(default="", description="来源国家的两字母代码，例如 US 或 CN；留空不限")
     webz_sentiment: Literal["auto", "positive", "negative", "neutral"] = Field(
         default="auto",
         description="情感过滤：auto 不限，或 positive、negative、neutral",
     )
     webz_domains: list[str] = Field(
+        max_length=1200,
         default_factory=list,
         description="只搜索这些来源域名，每项一条；留空不限",
     )
     webz_tickers: list[str] = Field(
+        max_length=1200,
         default_factory=list,
         description="相关公司的股票代码，每项一条，例如 NVDA；留空不限",
     )
@@ -249,6 +281,7 @@ class EnginesSection(PluginConfigBase):
     # AnySearch
     anysearch_enabled: bool = Field(default=True, description="是否启用 AnySearch 搜索")
     anysearch_api_keys: list[str] = Field(
+        max_length=50,
         default_factory=list,
         description="AnySearch API key 列表，每项一把密钥；多个密钥随机尝试，留空使用匿名请求",
     )
@@ -266,6 +299,7 @@ class EnginesSection(PluginConfigBase):
     # Exa
     exa_enabled: bool = Field(default=False, description="是否启用 Exa 搜索")
     exa_api_keys: list[str] = Field(
+        max_length=50,
         default_factory=list,
         description="Exa API key 列表，每项一把密钥；单个密钥也填写到列表中，多个密钥随机尝试",
     )
@@ -309,6 +343,7 @@ class EnginesSection(PluginConfigBase):
     # Keenable
     keenable_enabled: bool = Field(default=False, description="是否启用 Keenable 搜索")
     keenable_api_keys: list[str] = Field(
+        max_length=50,
         default_factory=list,
         description="Keenable API key 列表，每项一把密钥；多个密钥随机尝试，留空使用匿名接口（按 IP 限流）",
     )
@@ -335,7 +370,19 @@ class EnginesSection(PluginConfigBase):
                 raise ValueError("AnySearch 标签参数必须是 JSON 对象")
         return value
 
-    @field_validator("exa_include_domains", "exa_exclude_domains", "exa_additional_queries", "webz_domains")
+    @field_validator(
+        "exa_include_domains",
+        "exa_exclude_domains",
+        "exa_additional_queries",
+        "webz_domains",
+        "tavily_api_keys",
+        "webz_api_keys",
+        "anysearch_api_keys",
+        "exa_api_keys",
+        "keenable_api_keys",
+        "you_api_keys",
+        "deepseek_api_keys",
+    )
     @classmethod
     def clean_search_lists(cls, values: list[str]) -> list[str]:
         return list(dict.fromkeys(value.strip() for value in values if value.strip()))
@@ -350,21 +397,18 @@ class EnginesSection(PluginConfigBase):
     def clean_webz_language(cls, value: str) -> str:
         return value.strip().lower()
 
-    @field_validator("webz_country")
+    @field_validator("webz_country", "exa_user_location")
     @classmethod
-    def clean_webz_country(cls, value: str) -> str:
+    def clean_country_code(cls, value: str) -> str:
         value = value.strip().upper()
         if value and (len(value) != 2 or not value.isascii() or not value.isalpha()):
-            raise ValueError("Webz 国家必须是两字母代码")
+            raise ValueError("国家或地区必须是两位英文字母")
         return value
 
-    @field_validator("exa_user_location")
+    @field_validator("exa_category")
     @classmethod
-    def validate_exa_location(cls, value: str) -> str:
-        value = value.strip().upper()
-        if value and (len(value) != 2 or not value.isascii() or not value.isalpha()):
-            raise ValueError("Exa 搜索位置必须是两字母国家代码")
-        return value
+    def clean_exa_category(cls, value: str) -> str:
+        return value.strip()
 
     @field_validator("exa_start_published_date", "exa_end_published_date")
     @classmethod
@@ -383,7 +427,7 @@ class EnginesSection(PluginConfigBase):
             raise ValueError("Exa 附加查询仅支持 deep-lite/deep 模式")
         if self.exa_search_type == "lite" and (self.exa_max_age_hours != -2 or self.exa_livecrawl_timeout_ms != 0):
             raise ValueError("Exa lite 模式不支持自定义缓存时效或服务端抓取超时")
-        category = self.exa_category.strip().lower()
+        category = self.exa_category.lower()
         if category in {"company", "people"} and (self.exa_start_published_date or self.exa_end_published_date):
             raise ValueError("Exa company/people 类别不支持发布日期过滤")
         if category == "people" and self.exa_exclude_domains:
@@ -394,6 +438,7 @@ class EnginesSection(PluginConfigBase):
     you_enabled: bool = Field(default=False, description="是否启用 You Search")
     you_news_enabled: bool = Field(default=False, description="是否启用 You Live News(early access)")
     you_api_keys: list[str] = Field(
+        max_length=50,
         default_factory=list,
         description="You API key 列表，每项一把密钥；Search、Live News、Contents 和 Images 共用",
     )
@@ -401,7 +446,7 @@ class EnginesSection(PluginConfigBase):
         default="",
         description="You 搜索时间范围(可选:day/week/month/year;留空表示不限)",
     )
-    you_offset: int = Field(default=0, description="You 搜索分页 offset(0-9,超出将被夹取)")
+    you_offset: int = Field(default=0, ge=0, le=9, description="You 搜索分页偏移量（0 至 9）")
     you_country: str = Field(default="", description="You 搜索国家代码(如 CN/US)")
     you_language: str = Field(default="", description="You 搜索语言(BCP 47,如 EN/zh-Hans)")
     you_safesearch: str = Field(
@@ -430,12 +475,13 @@ class EnginesSection(PluginConfigBase):
     # DeepSeek
     deepseek_enabled: bool = Field(default=False, description="是否启用 DeepSeek 官方联网搜索")
     deepseek_api_keys: list[str] = Field(
+        max_length=50,
         default_factory=list,
         description="DeepSeek API key 列表，每项一把密钥；单个密钥也填写到列表中，多个密钥随机尝试",
     )
     deepseek_base_url: str = Field(
         default="https://api.deepseek.com",
-        description="DeepSeek API 基础地址（自动适配 /anthropic/v1/messages 端点）",
+        description="DeepSeek 的 HTTPS 服务地址，请勿在地址内填写账号、密钥或查询参数。",
     )
     deepseek_model: str = Field(
         default="deepseek-chat",
@@ -443,6 +489,8 @@ class EnginesSection(PluginConfigBase):
     )
     deepseek_max_tokens: int = Field(
         default=2048,
+        ge=64,
+        le=16_384,
         description="DeepSeek 生成答案的最大 Token 数",
     )
 
@@ -450,9 +498,7 @@ class EnginesSection(PluginConfigBase):
 class ReverseImageSection(PluginConfigBase):
     """反向以图搜图（识图）参数"""
 
-    __ui_label__ = "以图搜图"
     __ui_icon__ = "scan-search"
-    __ui_order__ = 5
 
     enabled: bool = Field(
         default=True,
@@ -468,7 +514,7 @@ class ReverseImageSection(PluginConfigBase):
     )
     google_lens_profile_dir: str = Field(
         default="",
-        description="Google Lens 本地持久化浏览器用户数据目录；留空且未填 Cookie 时默认使用插件目录下的 .google_lens_profile",
+        description="留空时沿用已有浏览器资料。新建的登录资料保存在宿主分配的插件数据目录。",
     )
     google_lens_headless: bool = Field(
         default=True,
@@ -479,7 +525,10 @@ class ReverseImageSection(PluginConfigBase):
         description="Google Lens 浏览器内核选择：auto 优先探测系统 Chrome/Edge 并回退内置 Chromium",
     )
     google_lens_overview_wait_seconds: int = Field(
-        default=6, ge=0, le=30, description="已有网页结果时，最多再等多少秒读取 Google AI 概览；0 表示不额外等待。",
+        default=6,
+        ge=0,
+        le=30,
+        description="已有网页结果时，最多再等多少秒读取 Google AI 概览；0 表示不额外等待。",
     )
     yandex_enabled: bool = Field(
         default=True,
@@ -510,13 +559,11 @@ class ReverseImageSection(PluginConfigBase):
 class TranslationSection(PluginConfigBase):
     """缩写翻译(神奇海螺 nbnhhsh)参数"""
 
-    __ui_label__ = "缩写翻译"
     __ui_icon__ = "languages"
-    __ui_order__ = 6
 
     enabled: bool = Field(default=True, description="是否启用缩写翻译工具")
-    timeout_seconds: int = Field(default=10, description="API 请求超时(秒)")
-    max_retries: int = Field(default=3, description="API 请求失败时的最大重试次数")
+    timeout_seconds: int = Field(default=10, ge=1, le=60, description="API 请求超时(秒)")
+    max_retries: int = Field(default=3, ge=1, le=5, description="查询最多尝试次数，包含首次请求")
 
 
 # ---------------------------------------------------------------------------
