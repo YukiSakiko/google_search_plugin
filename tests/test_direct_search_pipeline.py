@@ -68,6 +68,45 @@ def _pipeline(
 
 
 class DirectSearchPipelineTests(unittest.IsolatedAsyncioTestCase):
+    async def test_concurrent_queries_share_one_search_and_summary_but_not_another_context(self) -> None:
+        pipeline, engines, _, llm = _pipeline("bing", [_result()])
+        self.addAsyncCleanup(pipeline.aclose)
+        answers = await asyncio.gather(*(pipeline.run(" question ", bot_name="bot") for _ in range(10)))
+        self.assertEqual(answers, ["Model-generated summary"] * 10)
+        self.assertEqual(await pipeline.run("question", bot_name="bot"), answers[0])
+        self.assertEqual(engines.search_with_fallback.await_count, 1)
+        self.assertEqual(llm.generate.await_count, 1)
+        await pipeline.run("Question", bot_name="bot")
+        await pipeline.run("question", bot_name="another bot")
+        await pipeline.run("question", bot_name="bot", tavily_topic_override="news")
+        self.assertEqual(engines.search_with_fallback.await_count, 4)
+        self.assertEqual(llm.generate.await_count, 4)
+
+    async def test_misses_and_degraded_answers_are_not_cached(self) -> None:
+        pipeline, engines, _, llm = _pipeline("bing", [_result()])
+        self.addAsyncCleanup(pipeline.aclose)
+        success = SearchResponse([_result()], "bing")
+        engines.search_with_fallback.side_effect = [SearchResponse([], ""), success, success, success]
+        llm.generate.side_effect = [LLMCallError("failed"), "   ", "recovered"]
+        self.assertIn("没有找到", await pipeline.run("q", bot_name="bot"))
+        self.assertIn("暂时不可用", await pipeline.run("q", bot_name="bot"))
+        self.assertIn("暂时不可用", await pipeline.run("q", bot_name="bot"))
+        for _ in range(2):
+            self.assertEqual(await pipeline.run("q", bot_name="bot"), "recovered")
+        self.assertEqual(engines.search_with_fallback.await_count, 4)
+
+    async def test_cache_weight_limit_does_not_truncate_a_large_direct_answer(self) -> None:
+        content = "汉" * 1_100_000 + "last line"
+        pipeline, engines, _, _ = _pipeline("keenable", [_result(content=content)])
+        self.addAsyncCleanup(pipeline.aclose)
+        for _ in range(3):
+            answer = await pipeline.run("q", bot_name="bot")
+            self.assertTrue(answer.endswith(content))
+        engines.search_with_fallback.assert_awaited_once()
+        self.assertTrue((await pipeline.run("other", bot_name="bot")).endswith(content))
+        self.assertTrue((await pipeline.run("q", bot_name="bot")).endswith(content))
+        self.assertEqual(engines.search_with_fallback.await_count, 3)
+
     async def test_delayed_session_close_does_not_mix_concurrent_tavily_answers(self) -> None:
         backend = SearchBackendSection(engine_order=["tavily"])
         chain = EngineChain(EnginesSection(tavily_enabled=True, tavily_api_keys=["test-token"]), backend)

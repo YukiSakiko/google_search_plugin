@@ -8,9 +8,11 @@ LLM 查询重写。工具调用结果由 host 的 maisaka.reasoning_engine 自�
 from __future__ import annotations
 
 import logging
+import sys
 from itertools import islice
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, NamedTuple
 
+from ..core.cache import AsyncTTLCache
 from ..core.urls import is_http_url
 from ..search_engines.registry import ENGINE_SPECS
 from .llm_runner import LLMCallError
@@ -24,6 +26,11 @@ if TYPE_CHECKING:
     from .llm_runner import LLMRunner
 
 logger = logging.getLogger(__name__)
+
+
+class _Answer(NamedTuple):
+    text: str
+    cacheable: bool = True
 
 
 def _format_direct_results(results: list[SearchResult], max_content_length: int | None = None) -> str:
@@ -55,25 +62,33 @@ class SearchPipeline:
         self._engines = engine_chain
         self._fetcher = content_fetcher
         self._llm = llm_runner
+        self._cache = AsyncTTLCache[tuple[str, str, str | None], _Answer](
+            maxsize=128, ttl=180, max_weight=4 * 1024 * 1024, weigh=lambda answer: sys.getsizeof(answer.text)
+        )
+
+    async def aclose(self) -> None:
+        await self._cache.aclose()
 
     async def run(
         self,
         question: str,
         *,
         bot_name: str,
-        tavily_topic_override: Optional[str] = None,
+        tavily_topic_override: str | None = None,
     ) -> str:
-        """执行主搜索。
+        """同一配置内合并重复请求。搜索词可能是大小写敏感的代码或网址。"""
+        question = question.strip()
+        if not question:
+            return "请提供搜索关键词。"
+        key = (question, bot_name, tavily_topic_override)
+        answer = await self._cache.get_or_create(
+            key,
+            lambda: self._search(*key),
+            cache_if=lambda value: value.cacheable and bool(value.text) and len(question) <= 4096,
+        )
+        return answer.text
 
-        Args:
-            question: 搜索关键词或问题(planner 直接给出,原样送引擎)
-            bot_name: bot 昵称(prompt 用)
-            tavily_topic_override: 调用方显式指定的 tavily topic
-
-        Returns:
-            API 直返结果或 LLM 总结文本;无可用结果时返回提示文本
-        """
-        # ---- 1. 多引擎 fallback 搜索 ---- #
+    async def _search(self, question: str, bot_name: str, tavily_topic_override: str | None) -> _Answer:
         max_results = self._backend.max_results
         response = await self._engines.search_with_fallback(
             question,
@@ -82,15 +97,14 @@ class SearchPipeline:
         )
         results, last_engine = response
         if not results:
-            return f"关于「{question}」，我没有找到相关的网络信息。"
+            return _Answer(f"关于「{question}」，我没有找到相关的网络信息。", cacheable=False)
 
         if ENGINE_SPECS[last_engine].direct:
             logger.info("%s 直接返回 API 搜索内容,跳过网页抓取与本地 LLM 总结", last_engine)
             # Keenable 和 Webz 按结果条数控制篇幅，不截断服务商返回的片段。
             limit = None if last_engine in {"keenable", "webz"} else self._backend.max_content_length
-            return _format_direct_results(results, limit)
+            return _Answer(_format_direct_results(results, limit))
 
-        # ---- 2. 内容补充与智能直出 (针对自带优质总结的 AI 引擎) ---- #
         if last_engine == "deepseek" and response.inline_answer:
             logger.info("DeepSeek 服务端已生成完整解答，直接返回并跳过本地 LLM 二次总结")
             answer = response.inline_answer.strip()
@@ -98,7 +112,7 @@ class SearchPipeline:
             external_links = [f"{idx}. [{r.title}]({r.url})" for idx, r in enumerate(islice(sources, 8), start=1)]
             if external_links:
                 answer += "\n\n【参考来源】：\n" + "\n".join(external_links)
-            return answer
+            return _Answer(answer)
 
         if last_engine != "tavily" and self._backend.fetch_content:
             # 只为前五个来源补正文，保留 You 已提供的 livecrawl 内容和原始排名。
@@ -106,7 +120,6 @@ class SearchPipeline:
             if missing:
                 await self._fetcher.fetch_batch(missing, last_success_engine=last_engine)
 
-        # ---- 3. summarize prompt ---- #
         formatted = format_results_for_prompt(results, max_content_length=self._backend.max_content_length)
         summarize_prompt = build_summarize_prompt(
             bot_name=bot_name,
@@ -120,10 +133,10 @@ class SearchPipeline:
             logger.warning("搜索结果总结失败，返回来源链接")
             final_answer = ""
         if final_answer and final_answer.strip():
-            return final_answer.strip()
+            return _Answer(final_answer.strip())
 
         # 抓取的正文可能含个人信息，降级时只展示搜索引擎返回的来源。
         links = "\n".join(f"- {r.title}: {r.url}" for r in results if r.title and is_http_url(r.url))
         if links:
-            return f"已找到相关结果，但总结服务暂时不可用，可手动查看：\n\n{links}"
-        return "搜索服务暂时不可用，请稍后再试。"
+            return _Answer(f"已找到相关结果，但总结服务暂时不可用，可手动查看：\n\n{links}", cacheable=False)
+        return _Answer("搜索服务暂时不可用，请稍后再试。", cacheable=False)
