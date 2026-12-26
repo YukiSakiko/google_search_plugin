@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, Mock, patch
-
 import json
 import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 from plugins.google_search_plugin.config import EnginesSection, SearchBackendSection
 from plugins.google_search_plugin.pipelines.engine_chain import EngineChain, SearchResponse
@@ -68,6 +67,30 @@ def _pipeline(
 
 
 class DirectSearchPipelineTests(unittest.IsolatedAsyncioTestCase):
+    async def test_bot_name_is_resolved_only_for_uncached_summaries_without_an_explicit_name(self) -> None:
+        resolve = AsyncMock(return_value="configured bot")
+        _, engines, fetcher, llm = _pipeline("webz", [_result()])
+        pipeline = SearchPipeline(
+            backend_cfg=SearchBackendSection(),
+            engine_chain=engines,
+            content_fetcher=fetcher,
+            llm_runner=llm,
+            resolve_bot_name=resolve,
+        )
+        self.addAsyncCleanup(pipeline.aclose)
+        await pipeline.run("direct")
+        resolve.assert_not_awaited()
+        engines.search_with_fallback.return_value = SearchResponse([_result()], "bing")
+        await pipeline.run("summary", bot_name="other bot")
+        resolve.assert_not_awaited()
+        await pipeline.run("summary")
+        self.assertIn("configured bot", llm.generate.await_args.args[0])
+        await pipeline.run("summary")
+        resolve.assert_awaited_once()
+        pipeline.clear_cache()
+        await pipeline.run("summary")
+        self.assertEqual(resolve.await_count, 2)
+
     async def test_concurrent_queries_share_one_search_and_summary_but_not_another_context(self) -> None:
         pipeline, engines, _, llm = _pipeline("bing", [_result()])
         self.addAsyncCleanup(pipeline.aclose)
@@ -211,9 +234,7 @@ class DirectSearchPipelineTests(unittest.IsolatedAsyncioTestCase):
         result = _result(published_at=published_at)
         pipeline, _, fetcher, llm = _pipeline("webz", [result])
         answer = await pipeline.run("question", bot_name="Test bot")
-        self.assertEqual(
-            answer, f"1. [{result.title}]({result.url})\n发布时间：{published_at}\n{result.content}"
-        )
+        self.assertEqual(answer, f"1. [{result.title}]({result.url})\n发布时间：{published_at}\n{result.content}")
         fetcher.fetch_batch.assert_not_awaited()
         llm.generate.assert_not_awaited()
 
@@ -232,16 +253,12 @@ class DirectSearchPipelineTests(unittest.IsolatedAsyncioTestCase):
         session.post.return_value = request
         session_context = MagicMock()
         session_context.__aenter__ = AsyncMock(return_value=session)
-        backend = SearchBackendSection(
-            default_engine="webz", max_results=1, max_content_length=30, fetch_content=True
-        )
+        backend = SearchBackendSection(default_engine="webz", max_results=1, max_content_length=30, fetch_content=True)
         options = {f"{name}_enabled": name == "webz" for name in _ENGINE_NAMES}
         chain = EngineChain(EnginesSection(**options, webz_api_keys=["fixture-only-token"]), backend)
         fetcher = SimpleNamespace(fetch_batch=AsyncMock())
         llm = SimpleNamespace(generate=AsyncMock())
-        pipeline = SearchPipeline(
-            backend_cfg=backend, engine_chain=chain, content_fetcher=fetcher, llm_runner=llm
-        )
+        pipeline = SearchPipeline(backend_cfg=backend, engine_chain=chain, content_fetcher=fetcher, llm_runner=llm)
         with patch("aiohttp.ClientSession", return_value=session_context):
             answer = await pipeline.run("recent news", bot_name="Test bot")
         self.assertEqual(answer, f"1. [News](https://example.com/news)\n发布时间：{published_at}\n{text}")
@@ -262,7 +279,10 @@ class DirectSearchPipelineTests(unittest.IsolatedAsyncioTestCase):
         llm.generate.assert_not_awaited()
 
     async def test_tavily_includes_inline_answer_in_summary_without_fetching_sources(self) -> None:
-        results = [_result("Tavily Summary", url="", rank=-1, abstract="Inline answer", content="Inline answer"), _result()]
+        results = [
+            _result("Tavily Summary", url="", rank=-1, abstract="Inline answer", content="Inline answer"),
+            _result(),
+        ]
         pipeline, engines, fetcher, llm = _pipeline("tavily", results)
         answer = await pipeline.run("Original question", bot_name="Test bot", tavily_topic_override="general")
         self.assertEqual(answer, "Model-generated summary")
@@ -308,9 +328,7 @@ class DirectSearchPipelineTests(unittest.IsolatedAsyncioTestCase):
 
         fetcher.fetch_batch.side_effect = add_content
         await pipeline.run("original", bot_name="bot")
-        fetcher.fetch_batch.assert_awaited_once_with(
-            [results[0], *results[2:5]], last_success_engine="you"
-        )
+        fetcher.fetch_batch.assert_awaited_once_with([results[0], *results[2:5]], last_success_engine="you")
         prompt = llm.generate.await_args.args[0]
         self.assertIn("Fetched Item 4", prompt)
         self.assertIn("A supplied body", prompt)

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import sys
+from collections.abc import Awaitable, Callable
 from itertools import islice
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -53,15 +54,17 @@ class SearchPipeline:
     def __init__(
         self,
         *,
-        backend_cfg: "SearchBackendSection",
-        engine_chain: "EngineChain",
-        content_fetcher: "ContentFetcher",
-        llm_runner: "LLMRunner",
+        backend_cfg: SearchBackendSection,
+        engine_chain: EngineChain,
+        content_fetcher: ContentFetcher,
+        llm_runner: LLMRunner,
+        resolve_bot_name: Callable[[], Awaitable[str]] | None = None,
     ) -> None:
         self._backend = backend_cfg
         self._engines = engine_chain
         self._fetcher = content_fetcher
         self._llm = llm_runner
+        self._resolve_bot_name = resolve_bot_name
         self._cache = AsyncTTLCache[tuple[str, str, str | None], _Answer](
             maxsize=128, ttl=180, max_weight=4 * 1024 * 1024, weigh=lambda answer: sys.getsizeof(answer.text)
         )
@@ -69,11 +72,14 @@ class SearchPipeline:
     async def aclose(self) -> None:
         await self._cache.aclose()
 
+    def clear_cache(self) -> None:
+        self._cache.clear()
+
     async def run(
         self,
         question: str,
         *,
-        bot_name: str,
+        bot_name: str = "",
         tavily_topic_override: str | None = None,
     ) -> str:
         """同一配置内合并重复请求。搜索词可能是大小写敏感的代码或网址。"""
@@ -120,6 +126,8 @@ class SearchPipeline:
             if missing:
                 await self._fetcher.fetch_batch(missing, last_success_engine=last_engine)
 
+        if not bot_name and self._resolve_bot_name is not None:
+            bot_name = await self._resolve_bot_name()
         formatted = format_results_for_prompt(results, max_content_length=self._backend.max_content_length)
         summarize_prompt = build_summarize_prompt(
             bot_name=bot_name,
