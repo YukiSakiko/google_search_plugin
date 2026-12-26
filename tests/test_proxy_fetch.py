@@ -134,6 +134,13 @@ class ProxyFetchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.received, [(f"http://{_PINNED_IP}/private", _HOSTS[0], None)])
         self.assertEqual(self.resolve.await_count, 1)
 
+    async def test_pinning_preserves_signed_query_and_canonicalizes_international_domain(self):
+        await self.download("http://例子.测试/中文?sig=a%2fb%3F%26%23")
+        self.assertEqual(
+            self.received,
+            [(f"http://{_PINNED_IP}/%E4%B8%AD%E6%96%87?sig=a%2fb%3F%26%23", "xn--fsqu00a.xn--0zwm56d", None)],
+        )
+
     @unittest.skipIf(x509 is None, "TLS 测试的临时证书需安装 cryptography")
     async def test_connect_same_ip_separates_host_sni_and_cross_domain_redirect(self):
         self.server_tls, client_tls = await asyncio.to_thread(tls_contexts)

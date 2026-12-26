@@ -100,6 +100,7 @@ class DownloadIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         app = web.Application()
         self.received = []
+        self.raw_paths = []
         app.router.add_get("/{path}", self.serve)
         server = TestServer(app, host="127.0.0.1")
         await server.start_server()
@@ -118,6 +119,9 @@ class DownloadIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
     async def serve(self, request):
         self.received.append((request.path, request.headers, request.transport))
+        self.raw_paths.append(request.raw_path)
+        if request.path == "/signed-redirect":
+            return web.Response(status=302, headers={"Location": "/signed%2Ddoc?a=%2F%26%3D%2B%23%3F"})
         if request.path == "/redirect":
             raise web.HTTPFound("/body", headers={"Set-Cookie": "secret=private"})
         if request.path == "/private":
@@ -155,6 +159,12 @@ class DownloadIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.received[1][1]["Host"], self.origin.split("//")[1])
         self.assertIs(self.received[0][2], self.received[1][2])
         self.assertEqual(self.dns.await_count, 1)
+
+    async def test_signed_paths_and_query_strings_are_not_requoted_on_download_or_redirect(self):
+        signed = "/signed%2Ddoc?a=%2F%26%3D%2B%23%3F"
+        await self.download(signed)
+        await self.download("/signed-redirect")
+        self.assertEqual(self.raw_paths, [signed, "/signed-redirect", signed])
 
     async def test_redirect_to_local_network_and_redirect_loop_stopped(self):
         with self.assertRaisesRegex(public.PublicFetchError, "不是公网"):

@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import re
 import socket
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import quote, urlsplit
 
 import aiohttp
 from yarl import URL
@@ -19,6 +21,8 @@ MAX_IMAGE_BYTES = 15 * 1024 * 1024
 MAX_HTML_BYTES = 2 * 1024 * 1024
 HTML_TYPES = frozenset({"text/html", "application/xhtml+xml", "text/plain"})
 _PUBLIC_V6 = ipaddress.IPv6Network("2000::/3")
+_INVALID_ESCAPE = re.compile(r"%(?![0-9a-fA-F]{2})")
+_PATH_SAFE = "!$&'()*+,;=:@/%"
 _DEFAULT_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
@@ -33,6 +37,21 @@ class PublicResource:
     body: bytes
     content_type: str
     charset: str | None
+
+
+def _target_url(value: str) -> URL:
+    # yarl 默认将 %2F、%3F 等改写为字面量，会破坏部分 CDN 的签名。主机名仍使用规范化结果。
+    target = URL(value)
+    if "%" not in value or _INVALID_ESCAPE.search(value):
+        return target
+    parts = urlsplit(value)
+    return URL.build(
+        scheme=target.scheme,
+        authority=target.raw_authority,
+        path=quote(parts.path, safe=_PATH_SAFE),
+        query_string=quote(parts.query, safe=_PATH_SAFE + "?"),
+        encoded=True,
+    )
 
 
 def _check_ip(value: str) -> str:
@@ -188,7 +207,7 @@ async def fetch_public_resource(
     if not is_http_url(url) or max_bytes <= 0 or timeout <= 0:
         raise PublicFetchError("公网下载地址或限制无效")
     try:
-        target = URL(url)
+        target = _target_url(url)
         limits = aiohttp.ClientTimeout(total=None, sock_connect=min(4, timeout), sock_read=timeout)
         async with asyncio.timeout(timeout), _session_scope(proxy, pool) as session:
             for _ in range(6):
@@ -214,7 +233,7 @@ async def fetch_public_resource(
                                 location = response.headers.get("Location")
                                 if not location:
                                     raise PublicFetchError("重定向缺少目标地址")
-                                target = target.join(URL(location))
+                                target = target.join(_target_url(location))
                                 break
                             if response.status != 200:
                                 raise PublicFetchError(f"下载失败（HTTP {response.status}）")
