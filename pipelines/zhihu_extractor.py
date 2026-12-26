@@ -1,7 +1,4 @@
-"""知乎专用抓取与 initialState 解析。
-
-设计原则:这是一个独立的"零 src 依赖"模块,只用 curl_cffi + bs4 + stdlib。
-"""
+"""仅向已知的知乎 HTTPS 页面发送配置的 Cookie。"""
 
 from __future__ import annotations
 
@@ -9,28 +6,66 @@ import asyncio
 import json
 import logging
 import re
-from typing import Any, Optional
-from urllib.parse import urlparse
+from typing import Any, NamedTuple
+from urllib.parse import urljoin, urlsplit
 
-from bs4 import BeautifulSoup
+from ..core.html import extract_fragment
+from ..core.urls import is_http_url
+from ..core.workers import WorkerPool, run_worker
 
 logger = logging.getLogger(__name__)
+_QUESTION_HOSTS = {"www.zhihu.com", "zhihu.com", "m.zhihu.com"}
+_ARTICLE_HOST = "zhuanlan.zhihu.com"
+_QUESTION = re.compile(r"/question/([0-9]+)(?:/answer/([0-9]+))?/?")
+_ARTICLE = re.compile(r"/p/([0-9]+)/?")
+_SCRIPT = re.compile(r"""<script\b[^>]{0,1024}\sid\s*=\s*['"]js-initialData['"][^>]{0,1024}>""", re.IGNORECASE)
+_MAX_ZHIHU_BYTES = 4 * 1024 * 1024
 
 
 def is_zhihu_url(url: str) -> bool:
-    """判断 URL 是否属于知乎站点。"""
-    if not url:
+    if not is_http_url(url):
         return False
-    try:
-        hostname = (urlparse(url).hostname or "").lower()
-    except ValueError:
-        return False
-    return hostname in {"www.zhihu.com", "zhihu.com", "zhuanlan.zhihu.com"}
+    parts = urlsplit(url)
+    return parts.hostname in _QUESTION_HOSTS | {_ARTICLE_HOST} and parts.port in (
+        None,
+        443 if parts.scheme == "https" else 80,
+    )
+
+
+class _Target(NamedTuple):
+    kind: str
+    entity_id: str
+    answer_id: str | None = None
+
+
+def _parse_zhihu_target(url: str) -> _Target | None:
+    if not is_zhihu_url(url):
+        return None
+    parts = urlsplit(url)
+    if parts.hostname == _ARTICLE_HOST:
+        match = _ARTICLE.fullmatch(parts.path)
+        return _Target("article", match[1]) if match else None
+    match = _QUESTION.fullmatch(parts.path)
+    if not match:
+        return None
+    return _Target("answer" if match[2] else "question", match[1], match[2])
+
+
+def _object(value: Any) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _text(value: Any) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _curl_imports():
+    from curl_cffi import CurlOpt, requests
+
+    return CurlOpt, requests
 
 
 class ZhihuExtractor:
-    """知乎专用抓取器(走 curl_cffi + 浏览器指纹)。"""
-
     def __init__(
         self,
         *,
@@ -38,269 +73,155 @@ class ZhihuExtractor:
         content_timeout: int = 10,
         max_content_length: int = 3000,
         proxy: str = "",
+        workers: WorkerPool | None = None,
     ) -> None:
         self._cookies = (zhihu_cookies or "").strip()
-        self._timeout = content_timeout
-        self._max_length = max_content_length
-        self._proxy = proxy or ""
+        self._timeout = content_timeout if content_timeout > 0 else 10
+        self._max_length = min(max_content_length, 50_000) if max_content_length > 0 else 50_000
+        self._proxy = (proxy or "").strip()
+        self._workers = workers
+        self._session = None
+        self._closed = False
 
     @property
     def enabled(self) -> bool:
-        return bool(self._cookies)
+        return bool(self._cookies) and not re.search(r"[\x00-\x1f\x7f]", self._cookies)
 
-    async def fetch(self, url: str) -> Optional[str]:
-        """抓取知乎页面内容。
+    def can_handle(self, url: str) -> bool:
+        return self.enabled and _parse_zhihu_target(url) is not None
 
-        Args:
-            url: 知乎页面 URL
+    async def aclose(self) -> None:
+        self._closed = True
+        if self._session is not None:
+            await self._session.close()
+            self._session = None
 
-        Returns:
-            提取到的正文(已截断到 max_content_length);失败时 None
-        """
-        if not self.enabled:
-            logger.info("[zhihu] cookies 未配置,跳过 %s", url)
+    async def fetch(self, url: str) -> str | None:
+        if self._closed or not self.enabled or not (target := _parse_zhihu_target(url)):
             return None
-
-        for profile_name, profile_url, headers, impersonate in self._build_profiles(url):
-            try:
-                response_ctx = await self._request(profile_url, headers=headers, impersonate=impersonate)
-            except Exception as exc:  # noqa: BLE001
-                logger.info("[zhihu] %s 请求失败: %s", profile_name, exc)
-                continue
-
-            html_text = str(response_ctx.get("text") or "")
-            final_url = str(response_ctx.get("final_url") or profile_url)
-            status_code = int(response_ctx.get("status_code") or 0)
-
-            if self._is_challenge_page(html_text, status_code):
-                logger.info("[zhihu] %s 命中风控页: %s -> %s", profile_name, profile_url, final_url)
-                continue
-
-            if self._is_login_page(final_url, html_text):
-                logger.info("[zhihu] %s 重定向到登录页: %s -> %s", profile_name, profile_url, final_url)
-                continue
-
-            initial_data = self._extract_initial_data(html_text)
-            if not initial_data:
-                logger.info("[zhihu] %s initialData 缺失: %s -> %s", profile_name, profile_url, final_url)
-                continue
-
-            content = self._extract_content_from_initial_data(profile_url, initial_data)
-            if content:
-                return content[: self._max_length]
-
-            logger.info("[zhihu] %s 目标实体未找到: %s -> %s", profile_name, profile_url, final_url)
-
+        parts = urlsplit(url)
+        current = f"https://{parts.hostname}{parts.path}"
+        try:
+            async with asyncio.timeout(self._timeout):
+                for _ in range(4):
+                    status, location, body = await self._request(current)
+                    if status in {301, 302, 303, 307, 308}:
+                        redirect = urljoin(current, location) if location else ""
+                        if not redirect.startswith("https://") or _parse_zhihu_target(redirect) != target:
+                            logger.warning("知乎跳转至登录页或未授权的地址，已停止访问")
+                            return None
+                        current = redirect
+                        continue
+                    if status != 200:
+                        logger.warning("知乎访问失败，HTTP %d", status)
+                        return None
+                    return await run_worker(self._parse_page, target, body, workers=self._workers)
+                logger.warning("知乎重定向次数过多")
+        except (ImportError, OSError, ValueError) as exc:
+            logger.warning("知乎抓取失败，异常类型 %s", type(exc).__name__)
         return None
 
-    # ------------------------------------------------------------------ #
-    # Internals
-    # ------------------------------------------------------------------ #
+    async def _request(self, url: str) -> tuple[int, str, bytes]:
+        if self._session is None:
+            CurlOpt, requests = await run_worker(_curl_imports, workers=self._workers)
+            if self._closed:
+                raise OSError("知乎会话已关闭")
+            if self._session is None:
+                self._session = requests.AsyncSession(
+                    trust_env=False,
+                    discard_cookies=True,
+                    max_clients=4,
+                    impersonate="chrome",
+                    curl_options={CurlOpt.PROXY: self._proxy, CurlOpt.NOPROXY: "" if self._proxy else "*"},
+                )
+        from curl_cffi.curl import CURL_WRITEFUNC_ERROR
 
-    def _build_profiles(self, url: str) -> list[tuple[str, str, dict[str, str], str]]:
-        base = {
-            "accept": (
-                "text/html,application/xhtml+xml,application/xml;q=0.9,"
-                "image/avif,image/webp,image/apng,*/*;q=0.8"
-            ),
-            "accept-language": "zh-CN,zh;q=0.9,en;q=0.8",
-            "referer": "https://www.zhihu.com/",
-            "origin": "https://www.zhihu.com",
-            "cache-control": "no-cache",
-            "pragma": "no-cache",
-            "cookie": self._cookies,
-        }
-        return [
-            (
-                "desktop",
-                url,
-                {
-                    **base,
-                    "user-agent": (
-                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                        "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-                    ),
-                },
-                "chrome",
-            ),
-            (
-                "ios",
-                url,
-                {
-                    **base,
-                    "user-agent": (
-                        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 "
-                        "(KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1"
-                    ),
-                },
-                "safari_ios",
-            ),
-            (
-                "mobile",
-                url,
-                {
-                    **base,
-                    "user-agent": (
-                        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 "
-                        "(KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
-                    ),
-                },
-                "chrome_android",
-            ),
-        ]
+        data = bytearray()
 
-    async def _request(
-        self,
-        url: str,
-        *,
-        headers: dict[str, str],
-        impersonate: str,
-    ) -> dict[str, Any]:
-        from curl_cffi import requests as curl_requests
+        def append(chunk: bytes) -> int:
+            # curl 在解压后调用此回调，超限直接中断传输，不保留无界的流式响应队列。
+            if len(data) + len(chunk) > _MAX_ZHIHU_BYTES:
+                return CURL_WRITEFUNC_ERROR
+            data.extend(chunk)
+            return len(chunk)
 
-        proxy = self._proxy or None
+        response = await self._session.get(
+            url,
+            headers={"Cookie": self._cookies},
+            timeout=self._timeout,
+            allow_redirects=False,
+            content_callback=append,
+        )
+        return response.status_code, response.headers.get("location", ""), bytes(data)
 
-        def do_request() -> Any:
-            return curl_requests.get(
-                url,
-                headers=headers,
-                impersonate=impersonate,
-                proxies={"https": proxy, "http": proxy} if proxy else None,
-                timeout=self._timeout,
-                allow_redirects=True,
+    def _parse_page(self, target: _Target, body: bytes) -> str | None:
+        text = body.decode("utf-8", errors="replace")
+        prefix = text[:16384].lower()
+        if any(
+            marker in prefix
+            for marker in (
+                'id="zh-zse-ck"',
+                "static.zhihu.com/zse-ck/",
+                'appname":"zse_ck"',
+                "<title>知乎 - 有问题，就会有答案</title>",
             )
-
-        response = await asyncio.to_thread(do_request)
-        return {
-            "status_code": int(response.status_code),
-            "final_url": str(response.url),
-            "text": str(response.text),
-        }
-
-    @staticmethod
-    def _is_challenge_page(html_text: str, status_code: int) -> bool:
-        lowered = html_text.lower()
-        return (
-            'id="zh-zse-ck"' in lowered
-            or "static.zhihu.com/zse-ck/" in lowered
-            or 'appname":"zse_ck"' in lowered
-            or (status_code == 403 and "zse-ck" in lowered)
-        )
-
-    @staticmethod
-    def _is_login_page(final_url: str, html_text: str) -> bool:
-        lowered_url = final_url.lower()
-        lowered_html = html_text.lower()
-        return (
-            "/signin" in lowered_url
-            or "/signup" in lowered_url
-            or "<title>知乎 - 有问题，就会有答案</title>" in lowered_html
-        )
-
-    @staticmethod
-    def _extract_initial_data(html_text: str) -> Optional[dict[str, Any]]:
-        soup = BeautifulSoup(html_text, "html.parser")
-        node = soup.select_one('script#js-initialData[type="text/json"]')
-        if node is None:
+        ):
+            logger.warning("知乎返回登录或验证页面")
             return None
-        raw = node.get_text(strip=True)
-        if not raw:
+        data = self._extract_initial_data(text)
+        if not data:
+            return None
+        return self._extract_content(target, data["initialState"])
+
+    @staticmethod
+    def _extract_initial_data(text: str) -> dict | None:
+        marker = text.find('id="js-initialData"')
+        start = text.rfind("<script", max(0, marker - 1024), marker) if marker >= 0 else -1
+        match = _SCRIPT.match(text, start) if start >= 0 else None
+        if not match:
+            match = _SCRIPT.search(text)
+        if not match:
+            return None
+        end = text.find("</script>", match.end())
+        if end < 0:
             return None
         try:
-            payload = json.loads(raw)
-        except Exception:
+            payload = json.loads(text[match.end() : end])
+        except (ValueError, RecursionError):
             return None
-        return payload if isinstance(payload.get("initialState"), dict) else None
+        return payload if isinstance(payload, dict) and isinstance(payload.get("initialState"), dict) else None
 
-    def _extract_content_from_initial_data(self, url: str, initial_data: dict[str, Any]) -> Optional[str]:
-        article_match = re.search(r"zhuanlan\.zhihu\.com/p/(?P<article_id>\d+)", url)
-        if article_match:
-            return self._extract_article(article_match.group("article_id"), initial_data)
+    def _extract_content(self, target: _Target, state: dict) -> str | None:
+        entities = _object(state.get("entities"))
+        entity_id = target.entity_id
+        if target.kind == "article":
+            article = _object(_object(entities.get("articles")).get(entity_id))
+            content = extract_fragment(_text(article.get("content")), self._max_length)
+            return self._join(_text(article.get("title")), content) if content else None
 
-        answer_match = re.search(r"zhihu\.com/question/(?P<question_id>\d+)/answer/(?P<answer_id>\d+)", url)
-        if answer_match:
-            return self._extract_answer(
-                answer_match.group("question_id"),
-                answer_match.group("answer_id"),
-                initial_data,
-            )
+        question = _object(_object(entities.get("questions")).get(entity_id))
+        title = _text(question.get("title"))
+        answers = _object(entities.get("answers"))
 
-        question_match = re.search(r"zhihu\.com/question/(?P<question_id>\d+)(?:[/?#]|$)", url)
-        if question_match:
-            return self._extract_question(question_match.group("question_id"), initial_data)
+        def answer_text(answer_id: str) -> str:
+            answer = _object(answers.get(answer_id))
+            return extract_fragment(_text(answer.get("content")), self._max_length)
 
-        return None
+        if target.answer_id:
+            content = answer_text(target.answer_id)
+            return self._join(title, content) if content else None
 
-    def _extract_article(self, article_id: str, initial_data: dict[str, Any]) -> Optional[str]:
-        article = (self._entities(initial_data).get("articles") or {}).get(article_id) or {}
-        if not isinstance(article, dict):
-            return None
-        return self._join_parts(
-            str(article.get("title") or "").strip(),
-            self._extract_text_from_html(str(article.get("content") or "")),
-        )
+        detail = extract_fragment(_text(question.get("detail")), self._max_length)
+        by_question = _object(_object(state.get("question")).get("answers"))
+        ids = _object(by_question.get(entity_id)).get("ids")
+        content = ""
+        if isinstance(ids, list):
+            for entry in ids:
+                key = entry.get("target") if isinstance(entry, dict) else entry
+                if isinstance(key, (str, int)) and (content := answer_text(str(key))):
+                    break
+        return self._join(title, detail, content) if detail or content else None
 
-    def _extract_answer(
-        self,
-        question_id: str,
-        answer_id: str,
-        initial_data: dict[str, Any],
-    ) -> Optional[str]:
-        entities = self._entities(initial_data)
-        question = (entities.get("questions") or {}).get(question_id) or {}
-        answer = (entities.get("answers") or {}).get(answer_id) or {}
-        if not isinstance(answer, dict):
-            return None
-        return self._join_parts(
-            str(question.get("title") or "").strip(),
-            self._extract_text_from_html(str(answer.get("content") or "")),
-        )
-
-    def _extract_question(self, question_id: str, initial_data: dict[str, Any]) -> Optional[str]:
-        entities = self._entities(initial_data)
-        question = (entities.get("questions") or {}).get(question_id) or {}
-        if not isinstance(question, dict):
-            return None
-
-        initial_state = initial_data.get("initialState") or {}
-        answer_map = ((initial_state.get("question") or {}).get("answers") or {}).get(question_id) or {}
-        answer_ids = answer_map.get("ids") or []
-        first_answer_id = None
-        if answer_ids:
-            first_entry = answer_ids[0]
-            if isinstance(first_entry, dict):
-                first_answer_id = first_entry.get("target")
-            else:
-                first_answer_id = first_entry
-
-        answer: dict[str, Any] = {}
-        if first_answer_id:
-            answer = (entities.get("answers") or {}).get(str(first_answer_id)) or {}
-
-        return self._join_parts(
-            str(question.get("title") or "").strip(),
-            self._extract_text_from_html(str(question.get("detail") or "")),
-            self._extract_text_from_html(str(answer.get("content") or "")) if isinstance(answer, dict) else "",
-        )
-
-    @staticmethod
-    def _extract_text_from_html(html_text: str) -> str:
-        if not html_text:
-            return ""
-        soup = BeautifulSoup(html_text, "html.parser")
-        for tag in soup(["script", "style"]):
-            tag.decompose()
-        return soup.get_text(separator="\n", strip=True).strip()
-
-    @staticmethod
-    def _join_parts(*parts: str) -> Optional[str]:
-        normalized = [p.strip() for p in parts if isinstance(p, str) and p.strip()]
-        if not normalized:
-            return None
-        return "\n\n".join(normalized)
-
-    @staticmethod
-    def _entities(initial_data: dict[str, Any]) -> dict[str, Any]:
-        initial_state = initial_data.get("initialState") or {}
-        entities = initial_state.get("entities") or {}
-        return entities if isinstance(entities, dict) else {}
+    def _join(self, *parts: str) -> str:
+        joined = "\n\n".join(part for part in parts if part)
+        return joined[: self._max_length]
