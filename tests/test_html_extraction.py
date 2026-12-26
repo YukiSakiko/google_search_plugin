@@ -1,0 +1,55 @@
+import codecs
+import unittest
+from unittest.mock import patch
+
+from plugins.google_search_plugin.core import html
+
+
+class HtmlDecodingTests(unittest.TestCase):
+    def test_malformed_charset_and_latin1_default_do_not_corrupt_utf8(self):
+        expected = "<p>中文正文</p>"
+        for name in (None, "utf8mb4", "none", "ISO-8859-1", "latin1", "unicode_escape", "zlib", "invalid\0charset"):
+            with self.subTest(name=name):
+                self.assertEqual(html.decode_html(expected.encode(), name), expected)
+        self.assertEqual(html.decode_html(codecs.BOM_UTF8 + expected.encode(), "GBK"), expected)
+
+    def test_truncated_utf8_that_also_decodes_as_gb18030(self):
+        raw = "中文正文".encode() + b"\xe6\x96"
+        self.assertNotIn("中文正文", raw.decode("gb18030"))
+        self.assertEqual(html.decode_html(raw, "utf-8"), "中文正文\ufffd")
+        self.assertEqual(html.decode_html(raw, None), "中文正文\ufffd")
+
+    def test_declared_and_implicit_gb18030(self):
+        for meta in (
+            '<meta charset="gbk">',
+            "<META CHARSET=gb2312>",
+            '<meta content="text/html; charset=GB18030">',
+            "",
+        ):
+            source = meta + "<p>中文正文</p>"
+            with self.subTest(meta=meta):
+                self.assertEqual(html.decode_html(source.encode("gb18030"), None), source)
+
+
+class ArticleTests(unittest.TestCase):
+    def test_script_only_empty_and_plaintext(self):
+        for source in (b"", b"  ", b"<script>alert('private')</script>", b'<?xml version="1.0"?>'):
+            self.assertIsNone(html.extract_article(source, None, "", 3000))
+        self.assertEqual(html.extract_article(b"a < b && c > d", None, "", 300, "text/plain"), "a < b && c > d")
+
+    def test_single_tree_and_no_navigation_or_scripts(self):
+        for content in ("短正文", "说明内容很清楚。" * 100):
+            source = (
+                "<html><head><title>site</title><script>bad()</script></head><body><nav>navigation</nav>"
+                f"<article><p>{content}</p></article><footer>footer</footer></body></html>"
+            ).encode()
+            with patch.object(html.lxml_html, "fromstring", wraps=html.lxml_html.fromstring) as parse:
+                result = html.extract_article(source, None, "https://example.org/", 200)
+                self.assertEqual(result, content[:200])
+                self.assertEqual(parse.call_count, 1)
+
+    def test_fragment_preserves_text_after_script_and_zero_limit(self):
+        self.assertEqual(html.extract_fragment("<p>前<script>private</script>后</p>", 0), "前后")
+        self.assertEqual(html.extract_fragment("<p>完整的文字</p>", 2), "完整")
+        self.assertEqual(html.extract_article("正文".encode(), None, "", -1), "正文")
+        self.assertIsNone(html.parse_html("<br>" * 120001))

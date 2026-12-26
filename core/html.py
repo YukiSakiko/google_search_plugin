@@ -1,0 +1,134 @@
+"""网页字符集识别和单次 DOM 正文提取，调用方在线程池中执行。"""
+
+from __future__ import annotations
+
+import codecs
+import logging
+import re
+from functools import cache
+
+from lxml import etree
+from lxml import html as lxml_html
+
+logger = logging.getLogger(__name__)
+_META_CHARSET = re.compile(rb"""<meta\b[^>]{0,1024}?\bcharset\s*=\s*['"]?\s*([a-z0-9._-]+)""", re.IGNORECASE)
+_XML_DECLARATION = re.compile(r"^\s*<\?xml\b[^>]*\?>", re.IGNORECASE)
+_NOISE = ("script", "style", "noscript", "nav", "header", "footer", "aside", "iframe", "template", "svg")
+_CHARSETS = re.compile(
+    r"(?:utf-8(?:-sig)?|utf-16(?:-be|-le)?|utf-32(?:-be|-le)?|gb18030|big5(?:hkscs)?|shift_jis|"
+    r"euc_jp|euc_kr|iso2022_jp|iso8859-\d+|cp\d+|koi8-[ru]|ascii)"
+)
+
+
+def _charset(value: str | None) -> str | None:
+    if not value:
+        return None
+    try:
+        name = codecs.lookup(value.strip()).name
+    except (LookupError, ValueError):
+        return None
+    if name in {"gbk", "gb2312"}:
+        return "gb18030"
+    # 排除历史 HTTP 默认值和非网页编码器，不能让服务端选择任意 Python codec。
+    if name == "iso8859-1" or not _CHARSETS.fullmatch(name):
+        return None
+    return name
+
+
+def decode_html(raw: bytes, http_charset: str | None) -> str:
+    if raw.startswith(codecs.BOM_UTF8):
+        return raw.decode("utf-8-sig", errors="replace")
+    if raw.startswith((codecs.BOM_UTF32_BE, codecs.BOM_UTF32_LE)):
+        return raw.decode("utf-32", errors="replace")
+    if raw.startswith((codecs.BOM_UTF16_BE, codecs.BOM_UTF16_LE)):
+        return raw.decode("utf-16", errors="replace")
+    meta = _META_CHARSET.search(raw[:4096])
+    candidates = (_charset(http_charset), _charset(meta[1].decode("ascii")) if meta else None, "utf-8", "gb18030")
+    for encoding in dict.fromkeys(candidates):
+        if not encoding:
+            continue
+        try:
+            return raw.decode(encoding)
+        except UnicodeError:
+            if encoding == "utf-8":
+                # 少量损坏的 UTF-8 也可能完全符合 GB18030 字节序列，不能因此把整页中文改成乱码。
+                partial = raw.decode("utf-8", errors="replace")
+                if partial.count("\ufffd") <= 2 and not partial.replace("\ufffd", "").isascii():
+                    return partial
+    return raw.decode("utf-8", errors="replace")
+
+
+@cache
+def _article_extractor():
+    # trafilatura 首次导入较慢，只在确实抓取正文的工作线程中加载一次。
+    from trafilatura import extract
+
+    return extract
+
+
+def _text(tree: lxml_html.HtmlElement, max_length: int) -> str:
+    parts = []
+    length = 0
+    for part in tree.itertext():
+        text = part.strip()
+        if not text:
+            continue
+        parts.append(text)
+        length += len(text) + 1
+        if max_length > 0 and length > max_length:
+            break
+    result = "\n".join(parts)
+    return result[:max_length] if max_length > 0 else result
+
+
+def parse_html(text: str) -> lxml_html.HtmlElement | None:
+    if not text or text.isspace():
+        return None
+    # 即使未超字节上限，数十万个空标签也能让 DOM 占用远超原始文本。
+    if text.count("<") > 120_000:
+        return None
+    try:
+        return lxml_html.fromstring(
+            _XML_DECLARATION.sub("", text, count=1),
+            parser=lxml_html.HTMLParser(no_network=True, remove_comments=True),
+        )
+    except (etree.ParserError, etree.XMLSyntaxError, ValueError):
+        return None
+
+
+def extract_fragment(text: str, max_length: int) -> str:
+    tree = parse_html(text)
+    if tree is None:
+        return ""
+    etree.strip_elements(tree, *_NOISE, with_tail=False)
+    return _text(tree, max_length)
+
+
+def extract_article(
+    raw: bytes, http_charset: str | None, url: str, max_length: int, content_type: str = "text/html"
+) -> str | None:
+    text = decode_html(raw, http_charset)
+    if content_type == "text/plain":
+        text = text.strip()
+        return (text[:max_length] if max_length > 0 else text) or None
+    tree = parse_html(text)
+    if tree is None:
+        return None
+    etree.strip_elements(tree, *_NOISE, with_tail=False)
+    if len(text) > 200:
+        try:
+            extracted = _article_extractor()(
+                tree,
+                url=url.partition("?")[0].partition("#")[0],
+                fast=True,
+                include_comments=False,
+                include_tables=True,
+            )
+        except (ImportError, etree.LxmlError, ValueError, TypeError, RecursionError) as exc:
+            logger.debug("正文提取失败，改用页面文字，异常类型 %s", type(exc).__name__)
+        else:
+            if extracted and len(extracted.strip()) > 80:
+                cleaned = extracted.strip()
+                return cleaned[:max_length] if max_length > 0 else cleaned
+    body = tree.find("body")
+    return _text(body if body is not None else tree, max_length) or None
