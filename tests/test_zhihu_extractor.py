@@ -1,12 +1,16 @@
 """知乎专用请求的 Cookie 边界与公开页面状态解析。"""
 
 import asyncio
+import gzip
 import json
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
+from urllib.parse import urlsplit
 
-from curl_cffi import CurlOpt
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+from curl_cffi import CurlOpt, requests
 from curl_cffi.curl import CURL_WRITEFUNC_ERROR
 from plugins.google_search_plugin.pipelines import zhihu_extractor as zhihu
 
@@ -146,3 +150,52 @@ class ZhihuTests(unittest.IsolatedAsyncioTestCase):
         state = {"entities": {"answers": {"2": "unexpected"}, "questions": {"1": True}}}
         with patch.object(self.extractor, "_request", AsyncMock(return_value=(200, "", page(state)))):
             self.assertIsNone(await self.extractor.fetch("https://www.zhihu.com/question/1/answer/2"))
+
+    async def test_real_curl_session_can_recover_after_cancellation_and_compressed_overflow(self):
+        received = []
+        started = asyncio.Event()
+        resume = asyncio.Event()
+
+        async def serve(request):
+            received.append((request.path, request.headers.get("Cookie")))
+            if request.path == "/p/4":
+                started.set()
+                await resume.wait()
+            if request.path == "/p/2":
+                return web.Response(status=302, headers={"Location": "/signin"})
+            body = page({"entities": {"articles": {"1": {"title": "标题", "content": "<p>正文</p>"}}}})
+            if request.path == "/p/3":
+                body += b" " * 200_000
+            return web.Response(body=gzip.compress(body), headers={"Content-Encoding": "gzip"})
+
+        app = web.Application()
+        app.router.add_get("/{path:.*}", serve)
+        server = TestServer(app, host="127.0.0.1")
+        await server.start_server()
+        self.addAsyncCleanup(server.close)
+        original_get = requests.AsyncSession.get
+
+        async def local_request(session, url, **kwargs):
+            parts = urlsplit(url)
+            self.assertEqual((parts.scheme, parts.hostname), ("https", "zhuanlan.zhihu.com"))
+            return await original_get(session, str(server.make_url(parts.path)), **kwargs)
+
+        base = "https://zhuanlan.zhihu.com/p/"
+        with (
+            patch.object(requests.AsyncSession, "get", new=local_request),
+            patch.object(zhihu, "_MAX_ZHIHU_BYTES", 4096),
+        ):
+            first = asyncio.create_task(self.extractor.fetch(base + "4"))
+            try:
+                await asyncio.wait_for(started.wait(), 3)
+                first.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await first
+            finally:
+                resume.set()
+            self.assertEqual(await self.extractor.fetch(base + "1"), "标题\n\n正文")
+            with self.assertLogs(zhihu.logger, "WARNING"):
+                self.assertIsNone(await self.extractor.fetch(base + "2"))
+                self.assertIsNone(await self.extractor.fetch(base + "3"))
+            self.assertEqual(await self.extractor.fetch(base + "1"), "标题\n\n正文")
+        self.assertEqual(received, [(f"/p/{index}", "fixture-only") for index in (4, 1, 2, 3, 1)])
