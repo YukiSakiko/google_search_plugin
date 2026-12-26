@@ -1,3 +1,8 @@
+[project]
+name = "google-search-plugin"
+dynamic = ["version"]
+requires-python = ">=3.11"
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["tools", "tests"]
@@ -5,3 +10,11 @@ pythonpath = ["tools", "tests"]
 [tool.ruff]
 target-version = "py311"
 line-length = 120
+
+[tool.ruff.lint.per-file-ignores]
+# 命令行工具要先在独立仓库下注册插件包名。
+"tools/google_lens_login.py" = ["E402"]
+"tools/probe_*.py" = ["E402"]
+
+[tool.uv]
+managed = false
