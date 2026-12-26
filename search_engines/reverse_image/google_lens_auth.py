@@ -20,7 +20,7 @@ async def _authenticated(context: Any) -> bool | None:
     try:
         async with asyncio.timeout(2):
             cookies = await context.cookies("https://www.google.com")
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - 兼容不同浏览器驱动的关闭异常。
         # 直接关窗时上下文先失效，此时保留窗口打开期间的最后一次判断。
         logger.debug("Google Lens 登录状态暂不可读：%s", type(exc).__name__)
         return None
@@ -62,7 +62,7 @@ async def wait_for_login(
     try:
         try:
             await page.goto(f"https://www.google.com/?hl={language}", wait_until="domcontentloaded", timeout=15000)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - 导航失败时仍允许用户手动登录。
             logger.warning("Google Lens 登录页未能打开，保留窗口供手动操作：%s", type(exc).__name__)
         on_ready()
         try:

@@ -23,8 +23,9 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
+from ...core.google_common import GOOGLE_INTERNAL_HOSTS, GOOGLE_SEARCH_DOMAINS, normalize_google_language
+from ...core.urls import normalize_url
 from .base import (
-    _GOOGLE_INTERNAL_HOSTS,
     ReverseImageMatch,
     ReverseImageOutput,
     deduplicate_matches,
@@ -52,6 +53,37 @@ logger = logging.getLogger(__name__)
 
 _LENS_UPLOAD_URL = "https://lens.google.com/v3/upload"
 _LOGIN_FINISH_TIMEOUT = 5.0
+_CAPTCHA_ERROR = "Google Lens 需要完成验证，请检查登录状态或稍后重试。"
+_CHALLENGE_SELECTOR = """() => !!document.querySelector(
+    '.g-recaptcha, iframe[src*="recaptcha"], form#captcha-form, [name="solveSimpleChallenge"]'
+)"""
+_RESULT_HOSTS = {"lens.google.com", *GOOGLE_SEARCH_DOMAINS, *("www." + host for host in GOOGLE_SEARCH_DOMAINS)}
+_BLOCKED_MEDIA = {"image", "media", "font"}
+
+
+async def _filter_resources(route: Any) -> None:
+    request = route.request
+    if request.resource_type in _BLOCKED_MEDIA:
+        await route.abort()
+        return
+    try:
+        target = urlparse(request.url)
+    except ValueError:
+        await route.abort()
+        return
+    host = target.hostname or ""
+    if (
+        host in {"google-analytics.com", "doubleclick.net"}
+        or host.endswith((".google-analytics.com", ".doubleclick.net"))
+        or target.path == "/gen_204"
+        or (request.resource_type == "document" and (
+            target.scheme != "https" or not any(host == site or host.endswith("." + site) for site in GOOGLE_SEARCH_DOMAINS)
+        ))
+    ):
+        await route.abort()
+        return
+    await route.continue_()
+
 
 
 @contextmanager
@@ -199,7 +231,7 @@ class GoogleLensReverseEngine:
         self.enabled = enabled
         self.proxy = (proxy or "").strip() or None
         self.timeout = max(int(timeout or 25), 10)
-        self.language = (language or "zh-CN").strip()
+        self.language = normalize_google_language(language)
         self.cookies = (cookies or "").strip()
         self.profile_dir = (profile_dir or "").strip()
         self._default_profile_dir = (default_profile_dir or "").strip()
@@ -209,6 +241,10 @@ class GoogleLensReverseEngine:
         self.overview_wait_seconds = max(0, min(30, int(overview_wait_seconds)))
 
         self._lock = asyncio.Lock()
+        self._slots = asyncio.Semaphore(3)
+        self._active = 0
+        self._idle = asyncio.Event()
+        self._idle.set()
         self._idle_seconds = max(0.0, idle_close_seconds)
         self._idle_timer: asyncio.TimerHandle | None = None
         self._idle_task: asyncio.Task[None] | None = None
@@ -234,6 +270,8 @@ class GoogleLensReverseEngine:
     async def _upload_for_vsrid_url(self, context: Any, image_bytes: bytes) -> tuple[str, str]:
         """阶段 1: 通过同一 Playwright 上下文携登录态 Cookie 上传图片，返回 (location_url, error)。"""
         mime_type, ext = detect_image_mime_and_ext(image_bytes)
+        if not mime_type:
+            return "", "不支持的图片格式"
         resp = await context.request.post(
             _LENS_UPLOAD_URL,
             params={
@@ -256,11 +294,17 @@ class GoogleLensReverseEngine:
         )
         try:
             loc = str(resp.headers.get("location") or "").strip()
+            if resp.status in (403, 429) or self._is_sorry_page(loc, ""):
+                return "", _CAPTCHA_ERROR
             if resp.status in (301, 302, 303, 307, 308) and loc:
-                return _ensure_hl_param(loc, self.language), ""
+                result = normalize_url(loc, _LENS_UPLOAD_URL)
+                target = urlparse(result)
+                if target.scheme != "https" or target.netloc not in _RESULT_HOSTS:
+                    return "", "Google Lens 返回了无效的结果地址"
+                return _ensure_hl_param(result, self.language), ""
             return "", f"Google Lens 上传未返回跳转地址 (HTTP {resp.status})"
         finally:
-            await resp.dispose()
+            await close_handle(resp, "dispose")
 
     async def _start_driver(self) -> Any:
         if self._playwright_missing:
@@ -309,15 +353,17 @@ class GoogleLensReverseEngine:
 
         session = await self._open_browser(self.profile_dir, headless=self.headless)
         self._context, self._browser, self._playwright = session.context, session.browser, session.driver
+        context_id = id(session.context)
 
         def disconnected(*_: Any) -> None:
-            if self._context is session.context:
+            if id(self._context) == context_id:
                 self._retire_browser = True
 
         try:
             session.context.on("close", disconnected)
             if session.browser is not None:
                 session.browser.on("disconnected", disconnected)
+            await session.context.route("**/*", _filter_resources)
             await self._inject_cookies_once()
         except BaseException:
             await self._close_search_browser()
@@ -382,7 +428,7 @@ class GoogleLensReverseEngine:
             "limit": max(max_results, 5),
             "labels": sorted(_AIO_LABELS),
             "noise": sorted(_AIO_NOISE_LINES),
-            "internalHosts": list(_GOOGLE_INTERNAL_HOSTS),
+            "internalHosts": list(GOOGLE_INTERNAL_HOSTS),
         }
 
         async def wait_for_result(overview_only: bool, seconds: int) -> dict:
@@ -501,6 +547,10 @@ class GoogleLensReverseEngine:
         try:
             if self._closed or self.is_login_active():
                 return
+            if self._active:
+                self._login_state = "error"
+                self._login_message = "当前正在识别图片，请稍后再打开登录窗口。"
+                return
             await self._close_search_browser()
             if self._closed:
                 return
@@ -580,6 +630,10 @@ class GoogleLensReverseEngine:
         async with self._lock:
             if self._closed:
                 return
+            if self._active:
+                self._login_state = "error"
+                self._login_message = "当前正在识别图片，请稍后再重置。"
+                return
             await self._stop_interactive_login()
             await self._close_search_browser()
             await self._drain_cleanups()
@@ -616,6 +670,8 @@ class GoogleLensReverseEngine:
                 engine="google_lens",
                 error="Google Lens 正在执行 WebUI 交互式登录，暂由备用引擎处理",
             )
+        if self._retire_browser and self._active:
+            return ReverseImageOutput(engine=self.engine, error="Google Lens 浏览器正在重启")
         if remaining := self.cooldown_remaining_seconds():
             return ReverseImageOutput(
                 engine="google_lens",
@@ -623,6 +679,11 @@ class GoogleLensReverseEngine:
                 error=f"Google Lens 处于风控冷却期（剩余 {remaining}s），已直接交由备用引擎",
             )
         return None
+
+    def _challenge(self) -> ReverseImageOutput:
+        self._captcha_cooldown_until = time.monotonic() + self.captcha_cooldown_seconds
+        logger.warning("Google Lens 需要验证码，改用备用引擎")
+        return ReverseImageOutput(engine=self.engine, captcha_triggered=True, error=_CAPTCHA_ERROR)
 
     async def search(
         self,
@@ -637,36 +698,39 @@ class GoogleLensReverseEngine:
         if unavailable := self._unavailable():
             return unavailable
         started = time.perf_counter()
-        async with self._lock:
-            if unavailable := self._unavailable():
-                return unavailable
-            timings = {"排队": round(time.perf_counter() - started, 3)}
-            cold = self._context is None
-            self._cancel_idle_timer()
+        async with self._slots:
+            timings: dict[str, float] = {}
+            cold = False
+            acquired = False
             page: Any = None
             try:
-                with _measure(timings, "浏览器就绪"):
-                    context = await self._ensure_context()
+                async with self._lock:
+                    if unavailable := self._unavailable():
+                        return unavailable
+                    timings["排队"] = round(time.perf_counter() - started, 3)
+                    cold = self._context is None
+                    self._cancel_idle_timer()
+                    with _measure(timings, "浏览器就绪"):
+                        context = await self._ensure_context()
+                    self._active += 1
+                    self._idle.clear()
                     self._search_count += 1
+                    acquired = True
+                    if self._closed:
+                        return ReverseImageOutput(engine=self.engine, error="Google Lens 已关闭")
+
                 with _measure(timings, "上传"):
                     vsrid_url, upload_err = await self._upload_for_vsrid_url(context, image_bytes)
+                if upload_err == _CAPTCHA_ERROR or self._is_sorry_page(vsrid_url, ""):
+                    return self._challenge()
                 if upload_err or not vsrid_url:
-                    return ReverseImageOutput(engine="google_lens", error=upload_err or "上传未拿到结果地址")
+                    return ReverseImageOutput(engine=self.engine, error=upload_err or "上传未拿到结果地址")
 
                 with _measure(timings, "导航"):
                     page = await acquire(context.new_page(), close_handle, self._driver_cleanups)
                     await page.goto(vsrid_url, wait_until="domcontentloaded", timeout=self.timeout * 1000)
-                    current_url = str(page.url or "")
-                    html_head = await page.evaluate("document.documentElement.outerHTML.slice(0, 12000)")
-                if self._is_sorry_page(current_url, html_head):
-                    if self.captcha_cooldown_seconds > 0:
-                        self._captcha_cooldown_until = time.monotonic() + self.captcha_cooldown_seconds
-                    logger.warning("Google Lens 返回验证码，改用备用引擎")
-                    return ReverseImageOutput(
-                        engine="google_lens",
-                        captcha_triggered=True,
-                        error="Google Lens 触发风控/人机验证，请检查登录态或稍后重试",
-                    )
+                    if self._is_sorry_page(page.url, "") or await page.evaluate(_CHALLENGE_SELECTOR):
+                        return self._challenge()
 
                 with _measure(timings, "提取"):
                     matches, ai_overview = await self._extract_from_page(page, max_results=max_results)
@@ -676,7 +740,8 @@ class GoogleLensReverseEngine:
                     ai_overview=ai_overview,
                 )
             except asyncio.CancelledError:
-                self._retire_browser = True
+                if acquired:
+                    self._retire_browser = True
                 raise
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Google Lens 搜索失败：%s", type(exc).__name__)
@@ -692,7 +757,8 @@ class GoogleLensReverseEngine:
                 )
                 return ReverseImageOutput(engine="google_lens", error=reason)
             finally:
-                await finish_cleanup(asyncio.create_task(self._finish_search(page)))
+                if acquired:
+                    await finish_cleanup(asyncio.create_task(self._finish_search(page)))
                 logger.info(
                     "Google Lens 耗时：%s，阶段（秒）=%s，总计=%.3fs",
                     "冷启动" if cold else "复用浏览器", timings, time.perf_counter() - started,
@@ -701,10 +767,15 @@ class GoogleLensReverseEngine:
     async def _finish_search(self, page: Any) -> None:
         if not await close_handle(page):
             self._retire_browser = True
-        if self._retire_browser or self._search_count >= 100 or self.cooldown_remaining_seconds():
-            await self._close_search_browser()
-        else:
-            self._schedule_idle_close()
+        async with self._lock:
+            self._active -= 1
+            if self._active:
+                return
+            self._idle.set()
+            if self._retire_browser or self._search_count >= 100 or self.cooldown_remaining_seconds():
+                await self._close_search_browser()
+            else:
+                self._schedule_idle_close()
 
     async def _close_search_browser(self) -> None:
         """仅关闭无头/搜索用 Playwright 上下文。"""
@@ -724,6 +795,10 @@ class GoogleLensReverseEngine:
         await finish_cleanup(asyncio.create_task(self._shutdown()))
 
     async def _shutdown(self) -> None:
+        try:
+            await asyncio.wait_for(self._idle.wait(), timeout=3)
+        except TimeoutError:
+            logger.debug("等待 Google Lens 标签页退出超时，继续关闭浏览器")
         async with self._lock:
             await self._stop_interactive_login()
             await self._close_search_browser()

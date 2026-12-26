@@ -43,9 +43,8 @@ class LensBrowserTests(unittest.IsolatedAsyncioTestCase):
             lens = GoogleLensReverseEngine(profile_dir=profile)
             launch = AsyncMock(side_effect=RuntimeError("SingletonLock"))
             driver = SimpleNamespace(chromium=SimpleNamespace(launch_persistent_context=launch), stop=AsyncMock())
-            with patch.object(lens, "_start_driver", return_value=driver):
-                with self.assertRaises(RuntimeError):
-                    await lens._ensure_context()
+            with patch.object(lens, "_start_driver", return_value=driver), self.assertRaises(RuntimeError):
+                await lens._ensure_context()
             launch.assert_awaited_once()
             driver.stop.assert_awaited_once()
 

@@ -17,7 +17,7 @@ _PROFILE_MARKER = ".maibot-lens-owner"
 _LOGIN_MARKER = ".maibot-lens-login"
 _PROFILE_SIGNATURE = b"google_search_plugin/lens/v1\n"
 _CLOSE_TIMEOUT = 3.0
-_START_TIMEOUT = 15.0
+_LATE_HANDLE_TIMEOUT = 5.0
 LAUNCH_ARGS = [
     "--disk-cache-size=33554432",
     "--media-cache-size=1048576",
@@ -118,7 +118,7 @@ async def close_handle(handle: Any, method: str = "close") -> bool:
     try:
         async with asyncio.timeout(_CLOSE_TIMEOUT):
             await getattr(handle, method)()
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - 继续尝试其他独立句柄的清理。
         logger.debug("关闭浏览器资源 %s 失败：%s", method, type(exc).__name__)
         return False
     return True
@@ -146,9 +146,9 @@ async def acquire(
     except asyncio.CancelledError:
         async def reap() -> None:
             try:
-                handle = await asyncio.wait_for(task, timeout=_START_TIMEOUT)
+                handle = await asyncio.wait_for(task, timeout=_LATE_HANDLE_TIMEOUT)
                 await dispose(handle)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - 后台回收任务没有外部等待者。
                 logger.debug("清理已取消的浏览器启动：%s", type(exc).__name__)
 
         cleanup = asyncio.create_task(reap())
@@ -197,6 +197,9 @@ async def launch_session(
                 else:
                     browser = await driver.chromium.launch(**launch)
                     context = await browser.new_context(**options)
+            except asyncio.CancelledError:
+                await close_handles(None, browser, None)
+                raise
             except Exception as exc:
                 await close_handles(None, browser, None)
                 # 路径占用、代理错误和缺少图形环境时，换浏览器也无法解决问题。

@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, NamedTuple
 from urllib.parse import urlsplit
 
 from ..core.cache import AsyncTTLCache
+from ..core.google_common import normalize_google_language
 from ..core.image_media import prepare_upload
 from ..core.workers import run_worker
 from ..search_engines.reverse_image import (
@@ -186,7 +187,7 @@ class ReverseImagePipeline:
         self._fetch_pool = fetch_pool
         self._workers = workers
 
-        hl = self._normalize_hl(google_language)
+        hl = normalize_google_language(google_language)
         proxy = (backend_cfg.proxy or "").strip() or None
         lens_timeout, yandex_timeout, bing_timeout = _stage_limits(
             backend_cfg.timeout, reverse_cfg.google_lens_overview_wait_seconds,
@@ -242,14 +243,6 @@ class ReverseImagePipeline:
     @property
     def last_engine(self) -> str:
         return self._last_engine.get()
-
-    @staticmethod
-    def _normalize_hl(lang: str) -> str:
-        cleaned = (lang or "zh-cn").strip()
-        if "-" in cleaned:
-            primary, region = cleaned.split("-", 1)
-            return f"{primary.strip().lower()}-{region.strip().upper()}"
-        return cleaned or "zh-CN"
 
     def get_cached_image(self, image_hash: str) -> str | None:
         """宿主二进制标识独立命名，命中时不读取或解码 base64 正文。"""

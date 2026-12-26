@@ -10,6 +10,7 @@ from urllib.parse import unquote_plus, urlsplit
 
 from lxml import etree
 
+from ...core.google_common import GOOGLE_INTERNAL_HOSTS
 from ...core.image_media import compute_image_hash, detect_image_mime_and_ext, verify_image_data
 from ...core.urls import is_http_url
 
@@ -35,21 +36,6 @@ _TRACKING_QUERY_KEYS = frozenset(
 )
 
 # 搜索结果中需要剔除的引擎自有内部域名
-_GOOGLE_INTERNAL_HOSTS = (
-    "google.com",
-    "google.co.jp",
-    "google.com.hk",
-    "google.com.tw",
-    "google.co.uk",
-    "google.co.kr",
-    "google.de",
-    "google.fr",
-    "gstatic.com",
-    "googleapis.com",
-    "googleusercontent.com",
-    "g.co",
-)
-
 _YANDEX_INTERNAL_HOSTS = (
     "yandex.com",
     "yandex.ru",
@@ -148,7 +134,7 @@ def json_attributes(html_text: str, attr: str, fields: tuple[str, ...]) -> Itera
 
 
 def is_google_internal_url(url: str) -> bool:
-    return is_host_in(url, _GOOGLE_INTERNAL_HOSTS)
+    return is_host_in(url, GOOGLE_INTERNAL_HOSTS)
 
 
 def is_yandex_internal_url(url: str) -> bool:
