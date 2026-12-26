@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
@@ -9,7 +10,7 @@ import json
 import unittest
 
 from plugins.google_search_plugin.config import EnginesSection, SearchBackendSection
-from plugins.google_search_plugin.pipelines.engine_chain import EngineChain
+from plugins.google_search_plugin.pipelines.engine_chain import EngineChain, SearchResponse
 from plugins.google_search_plugin.pipelines.search_pipeline import SearchPipeline
 from plugins.google_search_plugin.search_engines.base import SearchResult
 
@@ -49,8 +50,7 @@ def _pipeline(
     fetch_content: bool = True,
 ) -> tuple[SearchPipeline, SimpleNamespace, SimpleNamespace, SimpleNamespace]:
     engines = SimpleNamespace(
-        search_with_fallback=AsyncMock(return_value=(results, engine_name)),
-        last_tavily_answer="Previous Tavily answer",
+        search_with_fallback=AsyncMock(return_value=SearchResponse(results, engine_name)),
     )
     fetcher = SimpleNamespace(
         fetch_batch=AsyncMock(return_value=results),
@@ -67,6 +67,38 @@ def _pipeline(
 
 
 class DirectSearchPipelineTests(unittest.IsolatedAsyncioTestCase):
+    async def test_delayed_session_close_does_not_mix_concurrent_tavily_answers(self) -> None:
+        backend = SearchBackendSection(engine_order=["tavily"])
+        chain = EngineChain(EnginesSection(tavily_enabled=True, tavily_api_keys=["test-token"]), backend)
+        closing = asyncio.Event()
+        released = asyncio.Event()
+
+        async def hold_first_exit(*_):
+            closing.set()
+            await released.wait()
+
+        def session_for(key: str) -> MagicMock:
+            response = MagicMock(status=200)
+            body = {"answer": f"answer {key}", "results": [{"title": key, "url": f"https://example.com/{key}"}]}
+            response.text = AsyncMock(return_value=json.dumps(body))
+            session = MagicMock()
+            session.__aenter__.return_value = MagicMock()
+            session.__aenter__.return_value.post.return_value.__aenter__.return_value = response
+            return session
+
+        first = session_for("first")
+        first.__aexit__.side_effect = hold_first_exit
+        with patch("aiohttp.ClientSession", side_effect=[first, session_for("second")]):
+            pending = asyncio.create_task(chain.search_with_fallback("first", 1))
+            try:
+                await asyncio.wait_for(closing.wait(), 1)
+                second_response = await chain.search_with_fallback("second", 1)
+            finally:
+                released.set()
+            first_response = await pending
+        self.assertEqual(first_response.inline_answer, "answer first")
+        self.assertEqual(second_response.inline_answer, "answer second")
+
     async def test_new_engines_directly_return_content_and_links_without_fetch_or_llm(self) -> None:
         results = [
             _result("Content title", content="First line\nSecond line"),
@@ -195,14 +227,12 @@ class DirectSearchPipelineTests(unittest.IsolatedAsyncioTestCase):
         llm.generate.assert_not_awaited()
 
     async def test_tavily_keeps_inline_integration_and_existing_summary_path(self) -> None:
-        results = [_result()]
+        results = [_result("Tavily Summary", url="", rank=-1, abstract="Inline answer", content="Inline answer"), _result()]
         pipeline, engines, fetcher, llm = _pipeline("tavily", results)
         answer = await pipeline.run("Original question", bot_name="Test bot", tavily_topic_override="general")
         self.assertEqual(answer, "Model-generated summary")
         engines.search_with_fallback.assert_awaited_once_with("Original question", 7, tavily_topic="general")
-        fetcher.integrate_inline_content.assert_called_once_with(
-            results, "Previous Tavily answer", engine_name="Tavily"
-        )
+        self.assertIn("Inline answer", llm.generate.await_args.args[0])
         fetcher.fetch_batch.assert_not_awaited()
         llm.generate.assert_awaited_once()
 
@@ -286,7 +316,6 @@ class NewEngineFallbackTests(unittest.IsolatedAsyncioTestCase):
         chain.duckduckgo.search.return_value = results
         self.assertEqual(await chain.search_with_fallback("query", 2), (results, "duckduckgo"))
         self.assertEqual([call[0] for call in calls.mock_calls], ["sogou", "bing", "tavily", "duckduckgo"])
-        self.assertEqual(chain.last_success_engine, "duckduckgo")
 
     async def test_custom_order_never_appends_working_unlisted_engines(self) -> None:
         for order in ((), ("sogou", "bing")):
@@ -303,16 +332,19 @@ class NewEngineFallbackTests(unittest.IsolatedAsyncioTestCase):
         )
         calls = self.spy_on_order(chain)
         results = [_result()]
-        chain.tavily.last_answer = "Tavily answer"
-        chain.tavily.search.return_value = results
-        self.assertEqual(await chain.search_with_fallback("q", 3, tavily_topic="news"), (results, "tavily"))
+        summary = _result("Tavily Summary", rank=-1, url="", content="Tavily answer")
+        chain.tavily.search.return_value = [summary, *results]
+        first = await chain.search_with_fallback("q", 3, tavily_topic="news")
+        self.assertEqual(first, ([summary, *results], "tavily"))
         self.assertEqual([call[0] for call in calls.mock_calls], ["tavily"])
         chain.tavily.search.assert_awaited_once_with("q", 3, topic="news")
-        self.assertEqual(chain.last_tavily_answer, "Tavily answer")
+        self.assertEqual(first.inline_answer, "Tavily answer")
         chain.tavily.search.return_value = []
         chain.keenable.search.return_value = results
-        self.assertEqual(await chain.search_with_fallback("q", 2), (results, "keenable"))
-        self.assertIsNone(chain.last_tavily_answer)
+        second = await chain.search_with_fallback("q", 2)
+        self.assertEqual(second, (results, "keenable"))
+        self.assertIsNone(second.inline_answer)
+        self.assertEqual(first.inline_answer, "Tavily answer")
 
     async def test_new_default_engine_runs_first_and_success_stops_fallback(self) -> None:
         for default in ("anysearch", "exa", "keenable", "webz"):
@@ -320,10 +352,9 @@ class NewEngineFallbackTests(unittest.IsolatedAsyncioTestCase):
                 chain = self.make_chain(default=default, enabled=_ENGINE_NAMES)
                 results = [_result()]
                 getattr(chain, default).search.return_value = results
-                actual, name = await chain.search_with_fallback("Original question", 4)
-                self.assertEqual((actual, name), (results, default))
-                self.assertEqual(chain.last_success_engine, default)
-                self.assertIsNone(chain.last_tavily_answer)
+                response = await chain.search_with_fallback("Original question", 4)
+                self.assertEqual(response, (results, default))
+                self.assertIsNone(response.inline_answer)
                 for engine_name in _ENGINE_NAMES:
                     search = getattr(chain, engine_name).search
                     if engine_name == default:
@@ -385,20 +416,19 @@ class NewEngineFallbackTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(fallback=fallback):
                 chain = self.make_chain(enabled=("anysearch", "exa", fallback))
                 chain.anysearch.search.side_effect = RuntimeError("Search unavailable")
-                chain.tavily.last_answer = "Tavily server answer"
                 results = [_result()]
+                if fallback == "tavily":
+                    results.insert(0, _result("Tavily Summary", rank=-1, url="", content="Tavily server answer"))
                 getattr(chain, fallback).search.return_value = results
-                self.assertEqual(
-                    await chain.search_with_fallback("question", 3, tavily_topic="general"),
-                    (results, fallback),
-                )
+                response = await chain.search_with_fallback("question", 3, tavily_topic="general")
+                self.assertEqual(response, (results, fallback))
                 chain.anysearch.search.assert_awaited_once_with("question", 3)
                 if fallback == "tavily":
                     chain.tavily.search.assert_awaited_once_with("question", 3, topic="general")
-                    self.assertEqual(chain.last_tavily_answer, "Tavily server answer")
+                    self.assertEqual(response.inline_answer, "Tavily server answer")
                 else:
                     getattr(chain, fallback).search.assert_awaited_once_with("question", 3)
-                    self.assertIsNone(chain.last_tavily_answer)
+                    self.assertIsNone(response.inline_answer)
 
     async def test_all_empty_engines_preserve_the_empty_chain_contract(self) -> None:
         chain = self.make_chain()

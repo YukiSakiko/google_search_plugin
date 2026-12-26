@@ -52,8 +52,9 @@ async def probe(provider: str, key: str, args: argparse.Namespace) -> dict:
 
     async def observed_search(*positional, **keywords):
         nonlocal found
-        found, engine = await original_search(*positional, **keywords)
-        return found, engine
+        response = await original_search(*positional, **keywords)
+        found = response.results
+        return response
 
     chain.search_with_fallback = observed_search
     requests = []

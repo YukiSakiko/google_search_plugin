@@ -1,14 +1,10 @@
-"""多引擎搜索 fallback 链。
-
-EngineChain 持有所有引擎实例 + 当次搜索的状态(last_success_engine /
-last_tavily_answer)。SearchPipeline 通过它发起搜索。
-"""
+"""按用户配置顺序尝试引擎，每次调用独立返回命中引擎与结果。"""
 
 from __future__ import annotations
 
 import json
 import logging
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 
 from ..search_engines.anysearch import AnySearchEngine
 from ..search_engines.bing import BingEngine
@@ -31,6 +27,18 @@ if TYPE_CHECKING:
     from ..search_engines.base import SearchResult
 
 logger = logging.getLogger(__name__)
+
+
+class SearchResponse(NamedTuple):
+    results: list[SearchResult]
+    engine: str
+
+    @property
+    def inline_answer(self) -> str | None:
+        """Tavily 和 DeepSeek 将本次生成的摘要放在来源列表之前。"""
+        if self.results and self.results[0].rank == -1:
+            return self.results[0].content or None
+        return None
 
 
 def _build_common_cfg(backend: "SearchBackendSection") -> dict[str, Any]:
@@ -209,16 +217,13 @@ class EngineChain:
         self.you_news = YouLiveNewsEngine(_build_engine_dict("you_news", engines, common))
         self.you_contents = YouContentsClient(_build_engine_dict("you_contents", engines, contents_common))
 
-        self.last_success_engine: Optional[str] = None
-        self.last_tavily_answer: Optional[str] = None
-
     async def search_with_fallback(
         self,
         query: str,
         num_results: int,
         *,
         tavily_topic: Optional[str] = None,
-    ) -> tuple[list[SearchResult], str]:
+    ) -> SearchResponse:
         """带降级的搜索。
 
         Args:
@@ -227,7 +232,7 @@ class EngineChain:
             tavily_topic: 可选的 Tavily topic 覆写(general/news)
 
         Returns:
-            Tuple[list[SearchResult], str]: 搜索结果列表与成功命中的引擎名称;所有引擎都失败时返回 ([], "")
+            搜索结果与命中引擎，全部失败时两者均为空。
         """
         engines_cfg = self._engines_cfg
 
@@ -251,10 +256,8 @@ class EngineChain:
                     results = await engine.search(query, num_results)
                 if results:
                     logger.info("%s 搜索成功,返回 %d 条", engine_name, len(results))
-                    self.last_success_engine = engine_name
-                    self.last_tavily_answer = getattr(engine, "last_answer", None) if engine_name == "tavily" else None
-                    return results, engine_name
+                    return SearchResponse(results, engine_name)
             except Exception as exc:  # noqa: BLE001
-                logger.warning("%s 搜索失败: %s", engine_name, exc)
+                logger.warning("%s 搜索失败: %s", engine_name, type(exc).__name__)
 
-        return [], ""
+        return SearchResponse([], "")

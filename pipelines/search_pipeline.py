@@ -72,11 +72,12 @@ class SearchPipeline:
         """
         # ---- 1. 多引擎 fallback 搜索 ---- #
         max_results = self._backend.max_results
-        results, last_engine = await self._engines.search_with_fallback(
+        response = await self._engines.search_with_fallback(
             question,
             max_results,
             tavily_topic=tavily_topic_override,
         )
+        results, last_engine = response
         if not results:
             return f"关于「{question}」，我没有找到相关的网络信息。"
 
@@ -87,10 +88,9 @@ class SearchPipeline:
             return _format_direct_results(results, limit)
 
         # ---- 2. 内容补充与智能直出 (针对自带优质总结的 AI 引擎) ---- #
-        deepseek_summary_result = next((r for r in results if r.rank == -1 and r.title == "DeepSeek Summary"), None)
-        if last_engine == "deepseek" and deepseek_summary_result and deepseek_summary_result.content:
+        if last_engine == "deepseek" and response.inline_answer:
             logger.info("DeepSeek 服务端已生成完整解答，直接返回并跳过本地 LLM 二次总结")
-            answer = deepseek_summary_result.content.strip()
+            answer = response.inline_answer.strip()
             # 提取真实外部网页引用链接 (仅保留 rank >= 0 且协议合法的真实外部网页，杜绝合成条目与内部端点泄漏)
             external_links = [
                 f"{idx}. [{r.title}]({r.url})"
@@ -104,7 +104,7 @@ class SearchPipeline:
             return answer
 
         if last_engine == "tavily":
-            self._fetcher.integrate_inline_content(results, self._engines.last_tavily_answer, engine_name="Tavily")
+            self._fetcher.integrate_inline_content(results, None, engine_name="Tavily")
         elif self._backend.fetch_content:
             results = await self._fetcher.fetch_batch(results, last_success_engine=last_engine)
 

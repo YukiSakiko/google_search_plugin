@@ -33,7 +33,6 @@ class TavilyEngine(BaseSearchEngine, ApiKeyMixin):
             topic_cfg = topic_cfg.strip()
         self.topic = topic_cfg or None
         self.turbo = self.config.get("turbo", False)
-        self.last_answer: Optional[str] = None
 
     async def search(self, query: str, num_results: int, *, topic: Optional[str] = None) -> List[SearchResult]:
         """Execute a search request via the Tavily API."""
@@ -41,8 +40,6 @@ class TavilyEngine(BaseSearchEngine, ApiKeyMixin):
         if not api_keys:
             logger.warning("Tavily API key is not configured; skip Tavily search.")
             return []
-
-        self.last_answer = None
 
         topic_value = self.topic
         if topic is not None:
@@ -121,12 +118,6 @@ class TavilyEngine(BaseSearchEngine, ApiKeyMixin):
                     )
                     continue
 
-                if isinstance(data, dict):
-                    answer = data.get("answer")
-                    self.last_answer = answer.strip() if isinstance(answer, str) else None
-                else:
-                    self.last_answer = None
-
                 results_data = data.get("results", []) if isinstance(data, dict) else []
                 results: List[SearchResult] = []
 
@@ -154,7 +145,14 @@ class TavilyEngine(BaseSearchEngine, ApiKeyMixin):
                         )
                     )
 
-                return results[: min(len(results), num_results)]
+                    if len(results) == request_max_results:
+                        break
+
+                answer = data.get("answer") if isinstance(data, dict) else None
+                if results and isinstance(answer, str) and answer.strip():
+                    text = answer.strip()
+                    results.insert(0, SearchResult("Tavily Summary", "", text, abstract=text, content=text, rank=-1))
+                return results
 
         return []
 
