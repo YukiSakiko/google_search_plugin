@@ -1,0 +1,114 @@
+"""仅用于固定域名的搜索结果页。访问结果指向的网页必须走 public_fetch。"""
+
+from __future__ import annotations
+
+import random
+from collections.abc import Callable
+from typing import Any, TypeVar
+from urllib.parse import urlsplit
+
+import aiohttp
+
+from ..core.html import decode_html
+from ..core.http import read_limited, session_scope
+from ..core.urls import is_http_url, normalize_url
+from ..core.workers import run_worker
+from .base import BaseSearchEngine
+
+_T = TypeVar("_T")
+_MAX_SERP_BYTES = 4 * 1024 * 1024
+_DEFAULT_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+_REDIRECTS = frozenset({301, 302, 303, 307, 308})
+
+
+def css_class(name: str) -> str:
+    """在编译好的 XPath 中按完整的 CSS 类名匹配。"""
+    return f"contains(concat(' ', normalize-space(@class), ' '), ' {name} ')"
+
+
+def image_url(raw: object, base_url: str) -> str:
+    if not isinstance(raw, str):
+        return ""
+    return normalize_url(raw, base_url if raw.startswith("/") else "")
+
+
+class HtmlStatusError(OSError):
+    def __init__(self, status: int):
+        self.status = status
+        super().__init__(f"搜索页面返回 HTTP {status}")
+
+
+class HtmlSearchEngine(BaseSearchEngine):
+    _hosts: frozenset[str] = frozenset()
+
+    def __init__(self, config: dict[str, Any] | None = None) -> None:
+        super().__init__(config)
+        self.headers = {"Accept": "text/html,application/xhtml+xml,*/*;q=0.8", "Accept-Language": "en-GB,en;q=0.5"}
+        self._agents = self.config.get("user_agents") or (_DEFAULT_USER_AGENT,)
+        self._workers = self.config.get("_workers")
+        self._transport = self.config.get("_transport")
+
+    def _approved(self, url: str) -> bool:
+        if not is_http_url(url):
+            return False
+        parts = urlsplit(url)
+        return parts.scheme == "https" and parts.hostname in self._hosts and parts.port in {None, 443}
+
+    async def _request_html(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        follow: bool = True,
+        max_bytes: int = _MAX_SERP_BYTES,
+    ) -> tuple[int, str, str]:
+        if not self._approved(url):
+            raise ValueError("搜索页面地址不在引擎允许的范围内")
+        request_headers = {
+            **self.headers,
+            "Referer": f"https://{urlsplit(url).netloc}/",
+            "User-Agent": random.choice(self._agents),
+            **(headers or {}),
+        }
+        timeout = aiohttp.ClientTimeout(total=self.TIMEOUT, sock_connect=min(5, self.TIMEOUT))
+        try:
+            async with session_scope(self._transport) as session:
+                for _ in range(3):
+                    async with session.get(
+                        url,
+                        headers=request_headers,
+                        timeout=timeout,
+                        proxy=self.proxy,
+                        allow_redirects=False,
+                    ) as response:
+                        if response.status in _REDIRECTS:
+                            destination = normalize_url(response.headers.get("Location", ""), url)
+                            if follow and self._approved(destination):
+                                url = destination
+                                continue
+                            return response.status, destination, ""
+                        if response.status != 200:
+                            return response.status, url, ""
+                        body = await read_limited(response, max_bytes)
+                        charset = response.charset
+                        break
+                else:
+                    raise OSError("搜索页面重定向次数过多")
+        except aiohttp.ClientError as exc:
+            raise OSError(type(exc).__name__) from None
+        if len(body) > 65536:
+            text = await self._parse_in_worker(decode_html, body, charset)
+        else:
+            text = decode_html(body, charset)
+        return 200, url, text
+
+    async def _get_html(self, url: str, *, headers: dict[str, str] | None = None) -> str:
+        status, _, html = await self._request_html(url, headers=headers)
+        if status != 200:
+            raise HtmlStatusError(status)
+        return html
+
+    async def _parse_in_worker(self, parser: Callable[..., _T], *args: Any) -> _T:
+        return await run_worker(parser, *args, workers=self._workers)

@@ -1,16 +1,13 @@
-import base64
 import logging
 import random
-import re
 import unicodedata
-from bs4 import BeautifulSoup
-import aiohttp
 from dataclasses import dataclass
-from typing import List, Optional, Dict, Any
-import urllib.parse
-from urllib.parse import urlparse, urljoin, parse_qs
+from typing import Any
 
-from ..core.urls import is_http_url
+import aiohttp
+from bs4 import BeautifulSoup
+
+from ..core.urls import is_http_url, normalize_url
 
 logger = logging.getLogger(__name__)
 
@@ -28,7 +25,7 @@ USER_AGENTS = [
 ]
 
 
-def load_api_keys(config: Dict[str, Any]) -> List[str]:
+def load_api_keys(config: dict[str, Any]) -> list[str]:
     """仅读取配置中的密钥，去除空项、首尾空白和重复值。"""
     values = config.get("api_keys")
     if isinstance(values, str):
@@ -39,26 +36,26 @@ def load_api_keys(config: Dict[str, Any]) -> List[str]:
 
 
 class ApiKeyMixin:
-    api_keys: List[str]
+    api_keys: list[str]
 
-    def _init_api_keys(self, config: Dict[str, Any]) -> None:
+    def _init_api_keys(self, config: dict[str, Any]) -> None:
         self.api_keys = load_api_keys(config)
 
     def has_api_keys(self) -> bool:
         return bool(self.api_keys)
 
-    def _pick_api_key(self) -> Optional[str]:
+    def _pick_api_key(self) -> str | None:
         if not self.api_keys:
             return None
         return random.choice(self.api_keys)
 
-    def _iter_api_keys(self) -> List[str]:
+    def _iter_api_keys(self) -> list[str]:
         if not self.api_keys:
             return []
         return random.sample(self.api_keys, k=len(self.api_keys))
 
 
-def mask_api_key(api_key: Optional[str]) -> str:
+def mask_api_key(api_key: str | None) -> str:
     return "<configured>" if api_key else "<empty>"
 
 
@@ -84,16 +81,17 @@ class SearchResult:
 class BaseSearchEngine:
     """搜索引擎基类"""
 
-    config: Dict[str, Any]
+    config: dict[str, Any]
     TIMEOUT: int
     max_results: int
-    headers: Dict[str, str]
-    proxy: Optional[str]
+    headers: dict[str, str]
+    proxy: str | None
 
-    def __init__(self, config: Optional[Dict[str, Any]] = None) -> None:
+    def __init__(self, config: dict[str, Any] | None = None) -> None:
         self.config = config or {}
-        self.TIMEOUT = self.config.get("timeout", 10)
-        self.max_results = self.config.get("max_results", 10)
+        timeout = self.config.get("timeout", 10)
+        self.TIMEOUT = timeout if timeout > 0 else 10
+        self.max_results = max(self.config.get("max_results", 10), 1)
         self.headers = HEADERS.copy()
         self.proxy = self.config.get("proxy")
 
@@ -119,7 +117,7 @@ class BaseSearchEngine:
         """
         raise NotImplementedError()
 
-    async def _get_html(self, url: str, data: Optional[Dict[str, Any]] = None) -> str:
+    async def _get_html(self, url: str, data: dict[str, Any] | None = None) -> str:
         """获取HTML内容
 
         Args:
@@ -129,7 +127,7 @@ class BaseSearchEngine:
         Returns:
             HTML字符串
         """
-        headers = self.headers
+        headers = self.headers.copy()
         headers["Referer"] = url
         headers["User-Agent"] = random.choice(USER_AGENTS)
         async with aiohttp.ClientSession() as session:
@@ -149,53 +147,9 @@ class BaseSearchEngine:
     tidy_text = staticmethod(tidy_text)
     _is_valid_url = staticmethod(is_http_url)
 
-    def _normalize_url(self, url_raw: str, base_url: str = "") -> str:
-        """规范化URL处理
+    _normalize_url = staticmethod(normalize_url)
 
-        Args:
-            url_raw: 原始URL字符串
-            base_url: 基础URL，用于相对路径转换
-
-        Returns:
-            规范化后的URL字符串
-        """
-        if not url_raw:
-            return ""
-
-        try:
-            url = urllib.parse.unquote(str(url_raw))
-
-            # 处理 Bing 跳转链接 /ck/a?...&u=target
-            try:
-                parsed_raw = urlparse(url)
-                if parsed_raw.netloc.endswith("bing.com") and parsed_raw.path.startswith("/ck/a"):
-                    query_params = parse_qs(parsed_raw.query)
-                    target = query_params.get("u", [])
-                    if target:
-                        raw_target = urllib.parse.unquote(target[0])
-                        if raw_target.startswith("a1"):
-                            try:
-                                decoded_bytes = base64.b64decode(raw_target[2:] + "===")
-                                decoded_text = decoded_bytes.decode("utf-8", errors="ignore")
-                                match = re.search(r"https?://[^\s\"'>]+", decoded_text)
-                                raw_target = match.group(0) if match else decoded_text
-                            except Exception:
-                                pass
-                        url = raw_target
-            except Exception:
-                pass
-
-            if base_url and not url.startswith(("http://", "https://")):
-                url = urljoin(base_url, url)
-
-            if self._is_valid_url(url):
-                return url
-            else:
-                return ""
-        except Exception:
-            return ""
-
-    async def search(self, query: str, num_results: int) -> List[SearchResult]:
+    async def search(self, query: str, num_results: int) -> list[SearchResult]:
         """执行搜索
 
         Args:
@@ -242,6 +196,6 @@ class BaseSearchEngine:
 
             logger.info(f"Returning {len(results[:num_results])} search results for query '{query}'")
             return results[:num_results]
-        except Exception as e:
-            logger.error(f"Error in search for query {query}: {e}", exc_info=True)
+        except (aiohttp.ClientError, OSError, ValueError) as exc:
+            logger.warning("搜索页面解析失败，异常类型 %s", type(exc).__name__)
             return []
