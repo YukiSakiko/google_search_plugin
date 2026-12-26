@@ -5,31 +5,12 @@ from __future__ import annotations
 import asyncio
 import json
 import unittest
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import patch
 
 from plugins.google_search_plugin.config import EnginesSection, SearchBackendSection
 from plugins.google_search_plugin.pipelines.engine_chain import _build_common_cfg, _build_engine_dict
 from plugins.google_search_plugin.search_engines.keenable import KeenableEngine
-
-
-def response_context(body: object = None, status: int = 200) -> MagicMock:
-    response = MagicMock()
-    response.status = status
-    response.text = AsyncMock(return_value=json.dumps(body))
-    context = MagicMock()
-    context.__aenter__ = AsyncMock(return_value=response)
-    context.__aexit__ = AsyncMock(return_value=False)
-    return context
-
-
-def session_context(*responses: MagicMock | Exception) -> tuple[MagicMock, MagicMock]:
-    session = MagicMock()
-    session.post.side_effect = responses
-    context = MagicMock()
-    context.__aenter__ = AsyncMock(return_value=session)
-    context.__aexit__ = AsyncMock(return_value=False)
-    return context, session
-
+from provider_http import response_context, session_context
 
 ROWS = {
     "results": [
@@ -43,6 +24,17 @@ ROWS = {
 
 
 class KeenableEngineTests(unittest.IsolatedAsyncioTestCase):
+    async def test_blank_query_and_cooling_key_do_not_contact_the_public_endpoint(self) -> None:
+        client = KeenableEngine({"api_keys": ["bad-key"]})
+        context, session = session_context(response_context(status=401))
+        with patch("aiohttp.ClientSession", return_value=context) as factory:
+            self.assertEqual(await client.search("  ", 1), [])
+            self.assertEqual(await client.search("first", 1), [])
+            self.assertEqual(await client.search("second", 1), [])
+        factory.assert_called_once()
+        session.post.assert_called_once()
+        self.assertEqual(session.post.call_args.args[0], "https://api.keenable.ai/v1/search")
+
     async def test_keyless_request_uses_public_endpoint_with_title_header(self) -> None:
         context, session = session_context(response_context(ROWS))
         engine = KeenableEngine({"timeout": 12, "proxy": "http://localhost:8080", "max_results": 10})
@@ -125,20 +117,21 @@ class KeenableEngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(session.post.call_count, 2)
         self.assertEqual(results, [])
 
-    async def test_nonpositive_timeout_keeps_deadline_disabled(self) -> None:
+    async def test_nonpositive_timeout_uses_a_bounded_default(self) -> None:
         async def read_body() -> str:
             await asyncio.sleep(0)
             return json.dumps(ROWS)
 
         for timeout in (0, -1):
             with self.subTest(timeout=timeout):
-                response = response_context()
-                response.__aenter__.return_value.text.side_effect = read_body
-                context, _ = session_context(response)
-                with patch("aiohttp.ClientSession", return_value=context) as factory:
+                context, _ = session_context(response_context(reader=read_body))
+                with (
+                    patch("aiohttp.ClientSession", return_value=context),
+                    patch("asyncio.timeout", wraps=asyncio.timeout) as deadline,
+                ):
                     results = await KeenableEngine({"timeout": timeout}).search("q", 1)
                 self.assertEqual([r.title for r in results], ["First"])
-                self.assertIsNone(factory.call_args.kwargs["timeout"].total)
+                deadline.assert_called_once_with(10)
 
     async def test_configured_result_count_does_not_truncate_snippets(self) -> None:
         snippet = "text " * 1200 + "end"

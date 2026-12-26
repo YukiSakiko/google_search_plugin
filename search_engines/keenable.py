@@ -1,101 +1,53 @@
-import asyncio
-import json
-import logging
-from typing import Any, Dict, List, Optional
+from __future__ import annotations
 
-import aiohttp
+from typing import Any
 
-from .base import ApiKeyMixin, BaseSearchEngine, SearchResult, mask_api_key
-
-logger = logging.getLogger(__name__)
+from ..core.urls import is_http_url
+from .api_base import JsonApiEngine, as_rows, as_text
+from .base import SearchResult, tidy_text
 
 
-class KeenableEngine(BaseSearchEngine, ApiKeyMixin):
-    """Keenable web search. Works without a key through the public endpoint."""
+class KeenableEngine(JsonApiEngine):
+    """有配置时使用鉴权接口，只有从未配置密钥时才使用公共接口。"""
 
+    ALLOW_ANONYMOUS = True
+    # Keenable 的组织级限额不能靠切换密钥解决。
+    KEY_STATUSES = frozenset({401})
     BASE_URL = "https://api.keenable.ai"
     SEARCH_ENDPOINT = "/v1/search"
     PUBLIC_ENDPOINT = "/v1/search/public"
     CLIENT_TITLE = "google_search_plugin"
 
-    def __init__(self, config: Optional[Dict[str, Any]] = None) -> None:
+    def __init__(self, config: dict[str, Any] | None = None) -> None:
         super().__init__(config)
-        self._init_api_keys(self.config)
-        self.published_after = str(self.config.get("published_after") or "").strip()
+        self.published_after = as_text(self.config.get("published_after"))
 
-    async def search(self, query: str, num_results: int) -> List[SearchResult]:
-        configured_limit = max(1, min(int(self.max_results), 50))
-        requested_limit = num_results if num_results > 0 else configured_limit
-        limit = max(1, min(requested_limit, configured_limit))
-        payload: Dict[str, Any] = {"query": query, "max_results": limit}
+    async def search(self, query: str, num_results: int) -> list[SearchResult]:
+        query = as_text(query)
+        if not query:
+            return []
+        limit = self._limit(num_results, 50)
+        payload: dict[str, Any] = {"query": query, "max_results": limit}
         if self.published_after:
             payload["published_after"] = self.published_after
-        items = await self._request_items(payload)
-        results: List[SearchResult] = []
-        seen_urls = set()
-        for item in items:
+        endpoint = self.SEARCH_ENDPOINT if self.has_api_keys() else self.PUBLIC_ENDPOINT
+        data = await self._request_json(
+            self.BASE_URL + endpoint, payload=payload, headers={"X-Keenable-Title": self.CLIENT_TITLE}
+        )
+        if not isinstance(data, dict):
+            return []
+        results: list[SearchResult] = []
+        seen: set[str] = set()
+        for item in as_rows(data.get("results")):
             if not isinstance(item, dict):
                 continue
-            raw_url = item.get("url")
-            url = raw_url.strip() if isinstance(raw_url, str) else ""
-            if not self._is_valid_url(url) or any(char.isspace() for char in url) or url in seen_urls:
+            url = as_text(item.get("url"))
+            if url in seen or not is_http_url(url):
                 continue
-            raw_title = item.get("title")
-            title = self.tidy_text(raw_title) if isinstance(raw_title, str) else ""
-            snippet = ""
-            for field in ("snippet", "description"):
-                value = item.get(field)
-                if isinstance(value, str):
-                    snippet = value.strip()
-                    if snippet:
-                        break
-            seen_urls.add(url)
-            results.append(
-                SearchResult(title=title or url, url=url, snippet=snippet, abstract=snippet, rank=len(results))
-            )
+            title = tidy_text(item.get("title")) or url
+            snippet = as_text(item.get("snippet")) or as_text(item.get("description"))
+            seen.add(url)
+            results.append(SearchResult(title, url, snippet, abstract=snippet, rank=len(results)))
             if len(results) == limit:
                 break
         return results
-
-    async def _request_items(self, payload: Dict[str, Any]) -> List[Any]:
-        # A configured key never falls back to the keyless endpoint.
-        api_keys: List[Optional[str]] = list(self._iter_api_keys()) or [None]
-        # The outer deadline is shared by all keys; avoid a second, per-request timer.
-        deadline = self.TIMEOUT if self.TIMEOUT > 0 else None
-        try:
-            async with (
-                asyncio.timeout(deadline),
-                aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None)) as session,
-            ):
-                for api_key in api_keys:
-                    headers = {
-                        "Content-Type": "application/json",
-                        "Accept": "application/json",
-                        "X-Keenable-Title": self.CLIENT_TITLE,
-                    }
-                    if api_key:
-                        headers["X-API-Key"] = api_key
-                    endpoint = self.SEARCH_ENDPOINT if api_key else self.PUBLIC_ENDPOINT
-                    async with session.post(
-                        f"{self.BASE_URL}{endpoint}",
-                        json=payload,
-                        headers=headers,
-                        proxy=self.proxy,
-                        allow_redirects=False,
-                    ) as response:
-                        if response.status >= 300:
-                            logger.warning(
-                                "Keenable request failed: status=%s, key=%s",
-                                response.status,
-                                mask_api_key(api_key),
-                            )
-                            # Only an invalid credential can be fixed with a different key.
-                            if response.status == 401 and api_key:
-                                continue
-                            return []
-                        data = json.loads(await response.text())
-                        items = data.get("results") if isinstance(data, dict) else None
-                        return items if isinstance(items, list) else []
-        except (aiohttp.ClientError, OSError, ValueError) as exc:
-            logger.warning("Keenable request failed: exception=%s", type(exc).__name__)
-        return []
