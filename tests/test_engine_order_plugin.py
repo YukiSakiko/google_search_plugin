@@ -1,18 +1,12 @@
 """Plugin-boundary regressions for migrating and displaying engine order."""
 
 from copy import deepcopy
-from pathlib import Path
 from types import SimpleNamespace
-import sys
 import unittest
 from unittest.mock import AsyncMock, Mock
 
-_HOST_ROOT = Path(__file__).resolve().parents[3]
-if str(_HOST_ROOT) not in sys.path:
-    sys.path.insert(0, str(_HOST_ROOT))
-
-from plugins.google_search_plugin.config import LEGACY_ENGINE_ORDER, SearchBackendSection  # noqa: E402
-from plugins.google_search_plugin.plugin import GoogleSearchPlugin  # noqa: E402
+from plugins.google_search_plugin.config import LEGACY_ENGINE_ORDER, SearchBackendSection
+from plugins.google_search_plugin.plugin import GoogleSearchPlugin
 
 
 def _config(backend: dict) -> dict:

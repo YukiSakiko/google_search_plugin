@@ -39,7 +39,7 @@ pip-delete-this-directory.txt
 # Unit test / coverage reports
 /test/
 /tests/*
-!/tests/test_*.py
+!/tests/*.py
 htmlcov/
 .tox/
 .nox/

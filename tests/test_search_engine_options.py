@@ -3,21 +3,15 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from pathlib import Path
 from unittest.mock import patch
 
 import json
-import sys
 import unittest
 
 from pydantic import ValidationError
 
-_HOST_ROOT = Path(__file__).resolve().parents[3]
-if str(_HOST_ROOT) not in sys.path:
-    sys.path.insert(0, str(_HOST_ROOT))
-
-from plugins.google_search_plugin.config import EnginesSection, SearchBackendSection  # noqa: E402
-from plugins.google_search_plugin.pipelines.engine_chain import _build_common_cfg, _build_engine_dict  # noqa: E402
+from plugins.google_search_plugin.config import EnginesSection, SearchBackendSection
+from plugins.google_search_plugin.pipelines.engine_chain import _build_common_cfg, _build_engine_dict
 
 
 class SearchEngineOptionTests(unittest.TestCase):

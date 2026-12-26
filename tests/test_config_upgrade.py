@@ -15,20 +15,21 @@ import unittest
 
 import tomlkit
 
-_HOST_ROOT = Path(__file__).resolve().parents[3]
-if str(_HOST_ROOT) not in sys.path:
-    sys.path.insert(0, str(_HOST_ROOT))
-
-from plugins.google_search_plugin.config import ENGINE_LABELS  # noqa: E402
-from plugins.google_search_plugin.plugin import GoogleSearchPlugin  # noqa: E402
+from plugins.google_search_plugin.config import ENGINE_LABELS
+from plugins.google_search_plugin.plugin import GoogleSearchPlugin
 
 # Import the real Runner without initializing the host's global file logging.
 _HOST_LOGGER = ModuleType("src.common.logger")
 _HOST_LOGGER.get_logger = Mock(return_value=Mock(name="config_test_host_logger"))
 _HOST_LOGGER.get_console_handler = Mock()
 _HOST_LOGGER.initialize_logging = Mock()
-with patch.dict(sys.modules, {"src.common.logger": _HOST_LOGGER}):
-    from src.plugin_runtime.runner.runner_main import PluginRunner, rebuild_plugin_config_data
+try:
+    with patch.dict(sys.modules, {"src.common.logger": _HOST_LOGGER}):
+        from src.plugin_runtime.runner.runner_main import PluginRunner, rebuild_plugin_config_data
+except ModuleNotFoundError as exc:
+    if exc.name not in {"src", "src.plugin_runtime"}:
+        raise
+    raise unittest.SkipTest("配置写盘集成测试需在 MaiBot 宿主下运行") from None
 
 _NEW_ENGINE_DEFAULTS = {
     "anysearch_enabled": True,

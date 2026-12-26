@@ -3,31 +3,25 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from pathlib import Path
 from unittest.mock import patch
 
 import os
-import sys
 import unittest
 
-_PROJECT_ROOT = Path(__file__).resolve().parents[3]
-if str(_PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(_PROJECT_ROOT))
-
-from plugins.google_search_plugin.config import EnginesSection, SearchBackendSection  # noqa: E402
-from plugins.google_search_plugin.pipelines.engine_chain import (  # noqa: E402
+from plugins.google_search_plugin.config import EnginesSection, SearchBackendSection
+from plugins.google_search_plugin.pipelines.engine_chain import (
     EngineChain,
     _build_common_cfg,
     _build_engine_dict,
 )
-from plugins.google_search_plugin.pipelines.image_search_pipeline import ImageSearchPipeline  # noqa: E402
-from plugins.google_search_plugin.plugin import GoogleSearchPlugin  # noqa: E402
-from plugins.google_search_plugin.search_engines.base import load_api_keys  # noqa: E402
-from plugins.google_search_plugin.search_engines.anysearch import AnySearchEngine  # noqa: E402
-from plugins.google_search_plugin.search_engines.deepseek import DeepSeekEngine  # noqa: E402
-from plugins.google_search_plugin.search_engines.exa import ExaEngine  # noqa: E402
-from plugins.google_search_plugin.search_engines.tavily import TavilyEngine  # noqa: E402
-from plugins.google_search_plugin.search_engines.you import (  # noqa: E402
+from plugins.google_search_plugin.pipelines.image_search_pipeline import ImageSearchPipeline
+from plugins.google_search_plugin.plugin import GoogleSearchPlugin
+from plugins.google_search_plugin.search_engines.base import load_api_keys
+from plugins.google_search_plugin.search_engines.anysearch import AnySearchEngine
+from plugins.google_search_plugin.search_engines.deepseek import DeepSeekEngine
+from plugins.google_search_plugin.search_engines.exa import ExaEngine
+from plugins.google_search_plugin.search_engines.tavily import TavilyEngine
+from plugins.google_search_plugin.search_engines.you import (
     YouContentsClient,
     YouImagesEngine,
     YouLiveNewsEngine,

@@ -4,20 +4,14 @@ from __future__ import annotations
 
 from collections import Counter
 from copy import deepcopy
-from pathlib import Path
 from typing import Any, Iterator
 
-import sys
 import unittest
 
-_PROJECT_ROOT = Path(__file__).resolve().parents[3]
-if str(_PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(_PROJECT_ROOT))
+from maibot_sdk.config import generate_plugin_config_schema
 
-from maibot_sdk.config import generate_plugin_config_schema  # noqa: E402
-
-from plugins.google_search_plugin.config import GoogleSearchPluginConfig  # noqa: E402
-from plugins.google_search_plugin.config_ui import build_config_ui_schema  # noqa: E402
+from plugins.google_search_plugin.config import GoogleSearchPluginConfig
+from plugins.google_search_plugin.config_ui import build_config_ui_schema
 
 
 class ConfigUiSchemaTests(unittest.TestCase):
