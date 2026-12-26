@@ -15,7 +15,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-import shutil
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -35,14 +34,24 @@ from .base import (
     parse_cookie_header,
 )
 
+from .browser_runtime import (
+    BrowserSession,
+    acquire,
+    candidate_channels,
+    close_handle,
+    close_handles,
+    finish_cleanup,
+    launch_session,
+    prepare_profile_dir,
+    remove_owned_profile,
+)
+
 logger = logging.getLogger(__name__)
 
 _LENS_UPLOAD_URL = "https://lens.google.com/v3/upload"
 _CONSENT_COOKIE = "YES+cb.20220419-08-p0.cs+FX+111"
 _GOOGLE_AUTH_COOKIE_NAMES = frozenset({"SID", "HSID", "SSID", "SAPISID", "__Secure-1PSID", "__Secure-3PSID"})
 _LOGIN_MAX_WAIT_SECONDS = 15 * 60
-_PROFILE_MARKER = ".maibot-lens-owner"
-_PROFILE_SIGNATURE = b"google_search_plugin/lens/v1\n"
 
 
 @contextmanager
@@ -53,25 +62,6 @@ def _measure(timings: dict[str, float], stage: str) -> Iterator[None]:
     finally:
         timings[stage] = round(time.perf_counter() - started, 3)
 
-
-async def _close_handles(context: Any, browser: Any, driver: Any) -> None:
-    if context is None and browser is None and driver is None:
-        return
-
-    async def close() -> None:
-        for handle, method in ((context, "close"), (browser, "close"), (driver, "stop")):
-            if handle is not None:
-                try:
-                    await getattr(handle, method)()
-                except Exception as exc:
-                    logger.debug("关闭浏览器资源：%s", type(exc).__name__)
-
-    cleanup = asyncio.create_task(close())
-    try:
-        await asyncio.shield(cleanup)
-    except asyncio.CancelledError:
-        await cleanup
-        raise
 
 LoginState = Literal["idle", "starting", "waiting", "saving", "logged_in", "error"]
 
@@ -202,6 +192,7 @@ class GoogleLensReverseEngine:
         browser_channel: str = "auto",
         captcha_cooldown_seconds: int = 300,
         overview_wait_seconds: int = 6,
+        idle_close_seconds: float = 300,
     ) -> None:
         self.enabled = enabled
         self.proxy = (proxy or "").strip() or None
@@ -216,6 +207,13 @@ class GoogleLensReverseEngine:
         self.overview_wait_seconds = max(0, min(30, int(overview_wait_seconds)))
 
         self._lock = asyncio.Lock()
+        self._idle_seconds = max(0.0, idle_close_seconds)
+        self._idle_timer: asyncio.TimerHandle | None = None
+        self._idle_task: asyncio.Task[None] | None = None
+        self._retire_browser = False
+        self._search_count = 0
+        self._resolved_channel: str | None = None
+        self._playwright_missing = False
         self._closed = False
         self._driver_cleanups: set[asyncio.Task[None]] = set()
         self._playwright: Any = None
@@ -264,91 +262,92 @@ class GoogleLensReverseEngine:
         finally:
             await resp.dispose()
 
-    def _candidate_channels(self) -> list[Optional[str]]:
-        if self.browser_channel == "chromium":
-            return [None]
-        if self.browser_channel in {"chrome", "msedge"}:
-            return [self.browser_channel, None]
-        # auto: 优先系统 Chrome，回退 Edge 与 Playwright 内置 Chromium
-        return ["chrome", "msedge", None]
-
     async def _start_driver(self) -> Any:
+        if self._playwright_missing:
+            raise ImportError("playwright")
         try:
             from playwright.async_api import async_playwright
-        except ImportError as exc:
-            raise RuntimeError("当前 Python 环境未安装 playwright") from exc
-        startup = asyncio.create_task(async_playwright().start())
-        try:
-            return await asyncio.shield(startup)
-        except asyncio.CancelledError:
-            # 驱动进程可能已经创建，但 start 还没交回句柄。让本次搜索立即返回，
-            # 等句柄到达后仅关闭这个驱动，不接触下一次请求创建的浏览器。
-            async def finish_startup() -> None:
-                try:
-                    driver = await startup
-                    await driver.stop()
-                except Exception as exc:
-                    logger.debug("清理已取消的浏览器启动：%s", type(exc).__name__)
-
-            cleanup = asyncio.create_task(finish_startup())
-            self._driver_cleanups.add(cleanup)
-            cleanup.add_done_callback(self._driver_cleanups.discard)
+        except ImportError:
+            self._playwright_missing = True
             raise
+        return await async_playwright().start()
+
+    async def _drain_cleanups(self) -> None:
+        if self._driver_cleanups:
+            await asyncio.shield(asyncio.gather(*tuple(self._driver_cleanups), return_exceptions=True))
+
+    async def _open_browser(self, profile_dir: str, *, headless: bool) -> BrowserSession:
+        # 上一次取消的启动可能还持有相同目录的锁。
+        await self._drain_cleanups()
+        if profile_dir:
+            await asyncio.to_thread(self._prepare_profile, Path(profile_dir))
+        channels = candidate_channels(self.browser_channel)
+        if self._resolved_channel:
+            preferred = None if self._resolved_channel == "chromium" else self._resolved_channel
+            channels = [preferred] + [ch for ch in channels if ch != preferred]
+        async with asyncio.timeout(15):
+            session = await acquire(
+                launch_session(
+                    self._start_driver,
+                    channels=channels,
+                    profile_dir=profile_dir,
+                    language=self.language,
+                    proxy=self.proxy,
+                    headless=headless,
+                ),
+                BrowserSession.close,
+                self._driver_cleanups,
+            )
+        self._resolved_channel = session.channel or "chromium"
+        return session
 
     async def _ensure_context(self) -> Any:
-        """懒加载并复用 Playwright Context（支持持久化 Profile 与 Cookie 注入）。"""
+        if self._retire_browser:
+            await self._close_search_browser()
         if self._context is not None:
             return self._context
 
-        self._playwright = await self._start_driver()
-        proxy_cfg = {"server": self.proxy} if self.proxy else None
-        launch_args = ["--disable-blink-features=AutomationControlled"]
+        session = await self._open_browser(self.profile_dir, headless=self.headless)
+        self._context, self._browser, self._playwright = session.context, session.browser, session.driver
 
-        last_error: Optional[Exception] = None
-        for channel in self._candidate_channels():
-            common_kwargs: dict[str, Any] = {
-                "headless": self.headless,
-                "args": launch_args,
-            }
-            if proxy_cfg is not None:
-                common_kwargs["proxy"] = proxy_cfg
-            if channel:
-                common_kwargs["channel"] = channel
+        def disconnected(*_: Any) -> None:
+            if self._context is session.context:
+                self._retire_browser = True
 
-            try:
-                if self.profile_dir:
-                    self._prepare_profile(Path(self.profile_dir))
-                    self._context = await self._playwright.chromium.launch_persistent_context(
-                        user_data_dir=self.profile_dir,
-                        locale=self.language,
-                        viewport={"width": 1280, "height": 800},
-                        **common_kwargs,
-                    )
-                    self._browser = None
-                else:
-                    self._browser = await self._playwright.chromium.launch(**common_kwargs)
-                    self._context = await self._browser.new_context(
-                        locale=self.language,
-                        viewport={"width": 1280, "height": 800},
-                    )
-                logger.info(
-                    "Google Lens Playwright 已就绪 (channel=%s, persistent=%s, headless=%s)",
-                    channel or "bundled-chromium",
-                    bool(self.profile_dir),
-                    self.headless,
-                )
-                break
-            except Exception as exc:  # noqa: BLE001
-                last_error = exc
-                logger.debug("尝试启动 Playwright channel=%s 失败: %s", channel, exc)
-                continue
-
-        if self._context is None:
+        try:
+            session.context.on("close", disconnected)
+            if session.browser is not None:
+                session.browser.on("disconnected", disconnected)
+            await self._inject_cookies_once()
+        except BaseException:
             await self._close_search_browser()
-            raise RuntimeError(f"无法启动 Playwright 浏览器: {last_error}")
-
-        await self._inject_cookies_once()
+            raise
+        logger.info(
+            "Google Lens 浏览器就绪 (channel=%s, persistent=%s, headless=%s)",
+            self._resolved_channel, bool(self.profile_dir), self.headless,
+        )
         return self._context
+
+    def _cancel_idle_timer(self) -> None:
+        if self._idle_timer is not None:
+            self._idle_timer.cancel()
+            self._idle_timer = None
+
+    def _schedule_idle_close(self) -> None:
+        self._cancel_idle_timer()
+        if self._context is None or self._closed:
+            return
+
+        async def retire() -> None:
+            async with self._lock:
+                if self._idle_timer is timer:
+                    await self._close_search_browser()
+
+        def expire() -> None:
+            self._idle_task = asyncio.create_task(retire())
+
+        timer = asyncio.get_running_loop().call_later(self._idle_seconds, expire)
+        self._idle_timer = timer
 
     async def _inject_cookies_once(self) -> None:
         if self._cookies_injected or self._context is None:
@@ -452,39 +451,11 @@ class GoogleLensReverseEngine:
     def login_target_profile_dir(self) -> str:
         return self.profile_dir or self._default_profile_dir
 
-    def _is_default_profile(self, path: Path) -> bool:
-        if not self._default_profile_dir:
-            return False
-        default = Path(self._default_profile_dir)
-        # 自定义目录、别名、符号链接和 Windows 目录联接均不作为删除目标。
-        return (
-            path.absolute() == default.absolute()
-            and not path.is_symlink()
-            and path.resolve() == default.parent.resolve() / default.name
-        )
-
     def _prepare_profile(self, path: Path) -> None:
-        try:
-            path.mkdir(parents=True, exist_ok=False)
-        except FileExistsError:
-            if not path.is_dir():
-                raise
-            return
-        if self._is_default_profile(path):
-            with (path / _PROFILE_MARKER).open("xb") as marker:
-                marker.write(_PROFILE_SIGNATURE)
+        prepare_profile_dir(path, Path(self._default_profile_dir) if self._default_profile_dir else None)
 
     def _remove_owned_profile(self, path: Path) -> bool:
-        if not self._is_default_profile(path):
-            return False
-        marker = path / _PROFILE_MARKER
-        if not marker.is_file() or marker.is_symlink():
-            return False
-        with marker.open("rb") as source:
-            if source.read(len(_PROFILE_SIGNATURE) + 1) != _PROFILE_SIGNATURE:
-                return False
-        shutil.rmtree(path)
-        return True
+        return remove_owned_profile(path, Path(self._default_profile_dir) if self._default_profile_dir else None)
 
     def has_saved_profile(self) -> bool:
         target = self.login_target_profile_dir()
@@ -557,38 +528,11 @@ class GoogleLensReverseEngine:
             pass
 
     async def _run_interactive_login(self, target_dir: str) -> None:
-        pw: Any = None
-        context: Any = None
         detected_auth = False
         try:
-            self._prepare_profile(Path(target_dir))
-            pw = await self._start_driver()
-            self._login_playwright = pw
-
-            proxy_cfg = {"server": self.proxy} if self.proxy else None
-            launch_args = ["--disable-blink-features=AutomationControlled"]
-            last_error: Optional[Exception] = None
-            for channel in self._candidate_channels():
-                kwargs: dict[str, Any] = {
-                    "headless": False,
-                    "locale": self.language,
-                    "viewport": {"width": 1280, "height": 800},
-                    "args": launch_args,
-                }
-                if proxy_cfg is not None:
-                    kwargs["proxy"] = proxy_cfg
-                if channel:
-                    kwargs["channel"] = channel
-                try:
-                    context = await pw.chromium.launch_persistent_context(user_data_dir=target_dir, **kwargs)
-                    break
-                except Exception as exc:  # noqa: BLE001
-                    last_error = exc
-                    continue
-
-            if context is None:
-                raise RuntimeError(self._format_headed_launch_error(last_error))
-
+            session = await self._open_browser(target_dir, headless=False)
+            context = session.context
+            self._login_playwright = session.driver
             self._login_context = context
             done_event = self._login_done_event
             if done_event is not None:
@@ -633,14 +577,14 @@ class GoogleLensReverseEngine:
         except Exception as exc:  # noqa: BLE001
             logger.warning("Google Lens WebUI 登录启动失败: %s", exc)
             self._login_state = "error"
-            self._login_message = str(exc)
+            self._login_message = self._format_headed_launch_error(exc)
             if self._login_started_event is not None:
                 self._login_started_event.set()
             return
         finally:
             ctx_to_close, self._login_context = self._login_context, None
             pw_to_stop, self._login_playwright = self._login_playwright, None
-            await _close_handles(ctx_to_close, None, pw_to_stop)
+            await close_handles(ctx_to_close, None, pw_to_stop)
 
         # 登录成功后确保搜索端启用该持久化目录并清空风控冷却
         self.profile_dir = target_dir
@@ -688,10 +632,7 @@ class GoogleLensReverseEngine:
             if target_dir and Path(target_dir).exists():
                 cleanup = asyncio.create_task(asyncio.to_thread(self._remove_owned_profile, Path(target_dir)))
                 try:
-                    removed = await asyncio.shield(cleanup)
-                except asyncio.CancelledError:
-                    await cleanup
-                    raise
+                    removed = await finish_cleanup(cleanup)
                 except OSError as exc:
                     self._login_state = "error"
                     self._login_message = f"未能清除浏览器资料目录：{exc}"
@@ -745,19 +686,19 @@ class GoogleLensReverseEngine:
                 return unavailable
             timings = {"排队": round(time.perf_counter() - started, 3)}
             cold = self._context is None
-            ready = False
+            self._cancel_idle_timer()
             page: Any = None
             try:
                 with _measure(timings, "浏览器就绪"):
                     context = await self._ensure_context()
-                    ready = True
+                    self._search_count += 1
                 with _measure(timings, "上传"):
                     vsrid_url, upload_err = await self._upload_for_vsrid_url(context, image_bytes)
                 if upload_err or not vsrid_url:
                     return ReverseImageOutput(engine="google_lens", error=upload_err or "上传未拿到结果地址")
 
                 with _measure(timings, "导航"):
-                    page = await context.new_page()
+                    page = await acquire(context.new_page(), close_handle, self._driver_cleanups)
                     await page.goto(vsrid_url, wait_until="domcontentloaded", timeout=self.timeout * 1000)
                     current_url = str(page.url or "")
                     html_head = await page.evaluate("document.documentElement.outerHTML.slice(0, 12000)")
@@ -779,45 +720,57 @@ class GoogleLensReverseEngine:
                     ai_overview=ai_overview,
                 )
             except asyncio.CancelledError:
-                if cold and not ready:
-                    await self._close_search_browser()
+                self._retire_browser = True
                 raise
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Google Lens 搜索失败：%s", type(exc).__name__)
                 # 浏览器上下文异常断开时重置，确保下次调用能自动恢复
-                if "closed" in str(exc).lower() or "target" in str(exc).lower():
-                    await self._close_search_browser()
+                if isinstance(exc, BrokenPipeError) or any(
+                    word in str(exc).lower() for word in ("closed", "target", "disconnected", "crashed")
+                ):
+                    self._retire_browser = True
                 reason = (
                     "当前麦麦环境未安装 Playwright"
-                    if isinstance(exc.__cause__, ImportError)
+                    if isinstance(exc, ImportError)
                     else f"浏览器搜索失败：{type(exc).__name__}"
                 )
                 return ReverseImageOutput(engine="google_lens", error=reason)
             finally:
-                if page is not None:
-                    try:
-                        await page.close()
-                    except Exception:
-                        pass
+                await finish_cleanup(asyncio.create_task(self._finish_search(page)))
                 logger.info(
                     "Google Lens 耗时：%s，阶段（秒）=%s，总计=%.3fs",
                     "冷启动" if cold else "复用浏览器", timings, time.perf_counter() - started,
                 )
 
+    async def _finish_search(self, page: Any) -> None:
+        if not await close_handle(page):
+            self._retire_browser = True
+        if self._retire_browser or self._search_count >= 100 or self.cooldown_remaining_seconds():
+            await self._close_search_browser()
+        else:
+            self._schedule_idle_close()
+
     async def _close_search_browser(self) -> None:
         """仅关闭无头/搜索用 Playwright 上下文。"""
+        self._cancel_idle_timer()
+        self._search_count = 0
+        self._retire_browser = False
         ctx, self._context = self._context, None
         browser, self._browser = self._browser, None
         pw, self._playwright = self._playwright, None
         self._cookies_injected = False
 
-        await _close_handles(ctx, browser, pw)
+        await close_handles(ctx, browser, pw)
 
     async def aclose(self) -> None:
         """释放所有 Playwright 浏览器资源（含搜索上下文与交互式登录窗口）。"""
         self._closed = True
+        await finish_cleanup(asyncio.create_task(self._shutdown()))
+
+    async def _shutdown(self) -> None:
         async with self._lock:
             await self._stop_interactive_login()
             await self._close_search_browser()
-        if self._driver_cleanups:
-            await asyncio.gather(*list(self._driver_cleanups))
+        if self._idle_task is not None:
+            await self._idle_task
+        await self._drain_cleanups()
