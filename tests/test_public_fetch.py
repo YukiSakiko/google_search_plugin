@@ -9,12 +9,20 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from aiohttp import web
 from aiohttp.test_utils import TestServer
-from yarl import URL
-
 from plugins.google_search_plugin.pipelines import public_fetch as public
+from yarl import URL
 
 
 class AddressTests(unittest.IsolatedAsyncioTestCase):
+    async def test_third_party_contents_only_receives_public_addresses(self):
+        for url in ("javascript:alert(1)", "http://127.0.0.1/private", "https://user@host/"):
+            self.assertFalse(await public.is_public_destination(url))
+        records = [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("1.1.1.1", 443))]
+        with patch.object(asyncio.get_running_loop(), "getaddrinfo", AsyncMock(return_value=records)):
+            self.assertTrue(await public.is_public_destination("https://example.org/"))
+            records.append((socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", 443)))
+            self.assertFalse(await public.is_public_destination("https://example.org/"))
+
     async def test_literal_addresses_blocked_before_connecting_even_with_proxy(self):
         for host in (
             "127.0.0.1",

@@ -68,6 +68,17 @@ async def _public_addresses(url: URL) -> list[str]:
     return addresses
 
 
+async def is_public_destination(url: str) -> bool:
+    """筛选允许转交正文服务的地址，实际本地下载仍须逐跳重新校验并固定 IP。"""
+    if not is_http_url(url):
+        return False
+    try:
+        await _public_addresses(URL(url))
+    except (OSError, ValueError):
+        return False
+    return True
+
+
 class _PublicResolver(aiohttp.abc.AbstractResolver):
     """直连仅将本次校验过的地址交给连接器，保留双栈并发拨号和原始 TLS 主机名。"""
 

@@ -1,16 +1,14 @@
-"""URL 直访总结流程。
-
-工具调用结果由 host 的 maisaka.reasoning_engine 自动写入 ``tool_records`` 表,
-插件本身不写库。
-"""
+"""单页访问与总结。"""
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import sys
+from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING
 
-import aiohttp
-
+from ..core.cache import AsyncTTLCache
 from ..core.urls import is_http_url as is_url
 from .llm_runner import LLMCallError
 from .prompts import build_url_summarize_prompt
@@ -20,48 +18,51 @@ if TYPE_CHECKING:
     from .llm_runner import LLMRunner
 
 logger = logging.getLogger(__name__)
-
-
 __all__ = ["UrlPipeline", "is_url"]
 
 
 class UrlPipeline:
-    """URL 直访 → 抓正文 → LLM 总结。"""
-
     def __init__(
         self,
         *,
-        content_fetcher: "ContentFetcher",
-        llm_runner: "LLMRunner",
+        content_fetcher: ContentFetcher,
+        llm_runner: LLMRunner,
+        resolve_bot_name: Callable[[], Awaitable[str]] | None = None,
     ) -> None:
         self._fetcher = content_fetcher
         self._llm = llm_runner
+        self._resolve_bot_name = resolve_bot_name
+        self._cache = AsyncTTLCache[tuple[bytes, str], str](
+            maxsize=64, ttl=180, max_weight=1024 * 1024, weigh=sys.getsizeof
+        )
 
-    async def run(self, url: str, *, bot_name: str) -> str:
-        """执行 URL 直访总结。
+    def clear_cache(self) -> None:
+        self._cache.clear()
 
-        Args:
-            url: 用户提供的 URL
-            bot_name: bot 昵称(prompt 用)
+    async def aclose(self) -> None:
+        await self._cache.aclose()
 
-        Returns:
-            LLM 总结文本;抓取失败返回空字符串
-        """
-        logger.info("URL 直访开始: %s", url)
-        async with aiohttp.ClientSession(trust_env=True) as session:
-            content = await self._fetcher.fetch_single(session, url)
-
-        if not content:
-            logger.info("URL 内容抓取失败,返回空: %s", url)
+    async def run(self, url: str, *, bot_name: str = "") -> str:
+        """只缓存成功的总结。避免把带签名的长 URL 长期保存在缓存键中。"""
+        if not is_url(url):
             return ""
-
-        logger.info("成功抓取网页内容,长度=%d", len(content))
-        prompt = build_url_summarize_prompt(bot_name=bot_name, url=url, content=content)
-        logger.info("调用 LLM 对网页内容进行总结")
+        key = hashlib.sha256(url.encode()).digest(), bot_name
         try:
-            return await self._llm.generate(prompt)
-        except LLMCallError as exc:
-            logger.warning("url summarize LLM 调用失败: %s", exc)
-            # 不回显抓取到的原始页面内容(可能含 PII / 边栏 / 跟踪数据等
-            # 经 trafilatura 清洗后仍会漏的非主体文字)
-            return "已抓取该网页,但总结服务暂时不可用,请稍后再试。"
+            return await self._cache.get_or_create(key, lambda: self._summarize(url, bot_name))
+        except LLMCallError:
+            logger.warning("网页总结暂不可用")
+            return "已抓取该网页，但总结服务暂时不可用，请稍后再试。"
+
+    async def _summarize(self, url: str, bot_name: str) -> str:
+        content = await self._fetcher.fetch_single(url)
+        if not content:
+            return ""
+        if not bot_name and self._resolve_bot_name is not None:
+            bot_name = await self._resolve_bot_name()
+        # 查询串可能含一次性签名，模型只需正文与来源路径。
+        source = url.partition("?")[0].partition("#")[0]
+        prompt = build_url_summarize_prompt(bot_name=bot_name, url=source, content=content)
+        answer = await self._llm.generate(prompt)
+        if not answer or not answer.strip():
+            raise LLMCallError("网页总结为空")
+        return answer.strip()
