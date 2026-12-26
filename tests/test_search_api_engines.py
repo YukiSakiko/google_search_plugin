@@ -2,31 +2,13 @@
 
 from __future__ import annotations
 
-import json
+import asyncio
 import unittest
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import patch
 
 from plugins.google_search_plugin.search_engines.anysearch import AnySearchEngine
 from plugins.google_search_plugin.search_engines.exa import ExaEngine
-
-
-def response_context(body: object = None, status: int = 200, *, raw: str | None = None) -> MagicMock:
-    response = MagicMock()
-    response.status = status
-    response.text = AsyncMock(return_value=json.dumps(body) if raw is None else raw)
-    context = MagicMock()
-    context.__aenter__ = AsyncMock(return_value=response)
-    context.__aexit__ = AsyncMock(return_value=False)
-    return context
-
-
-def session_context(*responses: MagicMock) -> tuple[MagicMock, MagicMock]:
-    session = MagicMock()
-    session.post.side_effect = responses
-    context = MagicMock()
-    context.__aenter__ = AsyncMock(return_value=session)
-    context.__aexit__ = AsyncMock(return_value=False)
-    return context, session
+from provider_http import response_context, session_context
 
 
 def anysearch_body(results: list[object]) -> dict:
@@ -42,7 +24,7 @@ class SearchApiProtocolTests(unittest.IsolatedAsyncioTestCase):
                 body = anysearch_body(rows) if engine_type is AnySearchEngine else {"results": rows}
                 context, _ = session_context(response_context(body))
                 with patch("aiohttp.ClientSession", return_value=context):
-                    result, = await engine_type({"api_keys": ["key"]}).search("query", 1)
+                    (result,) = await engine_type({"api_keys": ["key"]}).search("query", 1)
                 self.assertEqual(result.content, content)
                 self.assertEqual(result.snippet, content[:500].strip())
                 self.assertIs(result.abstract, result.snippet)
@@ -74,14 +56,20 @@ class SearchApiProtocolTests(unittest.IsolatedAsyncioTestCase):
             )
         )
         client = AnySearchEngine({"timeout": 17, "proxy": "http://localhost:8080"})
-        with patch("aiohttp.ClientSession", return_value=context) as factory:
+        with (
+            patch("aiohttp.ClientSession", return_value=context) as factory,
+            patch("asyncio.timeout", wraps=asyncio.timeout) as deadline,
+        ):
             results = await client.search("test query", 3)
         args, kwargs = session.post.call_args
         self.assertEqual(args, ("https://api.anysearch.com/v1/search",))
         self.assertEqual(kwargs["json"], {"query": "test query", "max_results": 3, "format": "json"})
         self.assertNotIn("Authorization", kwargs["headers"])
         self.assertEqual(kwargs["proxy"], "http://localhost:8080")
-        self.assertEqual(factory.call_args.kwargs["timeout"].total, 17)
+        self.assertFalse(factory.call_args.kwargs["trust_env"])
+        self.assertFalse(kwargs["allow_redirects"])
+        self.assertEqual(kwargs["timeout"].sock_connect, 5)
+        deadline.assert_called_once_with(17)
         self.assertEqual(results[0].title, "https://example.com/a")
         self.assertEqual(results[0].snippet, "short")
         self.assertEqual(results[0].content, "line one\nline two")
@@ -160,7 +148,10 @@ class SearchApiProtocolTests(unittest.IsolatedAsyncioTestCase):
             )
         )
         client = ExaEngine({"api_keys": ["test-key"], "timeout": 23, "proxy": "http://localhost:8080"})
-        with patch("aiohttp.ClientSession", return_value=context) as factory:
+        with (
+            patch("aiohttp.ClientSession", return_value=context) as factory,
+            patch("asyncio.timeout", wraps=asyncio.timeout) as deadline,
+        ):
             results = await client.search("test query", 4)
         args, kwargs = session.post.call_args
         self.assertEqual(args, ("https://api.exa.ai/search",))
@@ -175,7 +166,10 @@ class SearchApiProtocolTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(kwargs["headers"]["x-api-key"], "test-key")
         self.assertEqual(kwargs["proxy"], "http://localhost:8080")
-        self.assertEqual(factory.call_args.kwargs["timeout"].total, 23)
+        self.assertFalse(factory.call_args.kwargs["trust_env"])
+        self.assertFalse(kwargs["allow_redirects"])
+        self.assertEqual(kwargs["timeout"].sock_connect, 5)
+        deadline.assert_called_once_with(23)
         self.assertEqual(results[0].title, "Title Here")
         self.assertEqual(results[0].snippet, "first second third")
         self.assertEqual(results[0].content, "first\nsecond\nthird")
@@ -453,26 +447,20 @@ class SearchApiProtocolTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([result.rank for result in results], [0, 1])
                 self.assertEqual(results[0].content, "")
 
-    async def test_bad_responses_retry_next_key(self) -> None:
-        malformed_bodies = [None, [], {}, {"results": {}}, {"data": []}, {"code": -1}, {"code": "0"}]
+    async def test_only_authentication_and_quota_failures_retry_the_next_key(self) -> None:
         for client_type in (AnySearchEngine, ExaEngine):
-            for bad_body in malformed_bodies:
-                with self.subTest(client=client_type.__name__, body=bad_body):
-                    rows = [{"url": "https://example.com/a", "title": "Good", "content": "text"}]
+            for status in (401, 402, 403, 429):
+                with self.subTest(client=client_type.__name__, status=status):
+                    rows = [{"url": "https://example.com/a", "title": "Good"}]
                     body = anysearch_body(rows) if client_type is AnySearchEngine else {"results": rows}
-                    context, session = session_context(response_context(bad_body), response_context(body))
+                    context, session = session_context(response_context(status=status), response_context(body))
                     client = client_type({"api_keys": ["first-key", "second-key"]})
                     with (
                         patch("aiohttp.ClientSession", return_value=context),
-                        patch.object(
-                            client,
-                            "_iter_api_keys",
-                            return_value=["first-key", "second-key"],
-                        ),
+                        patch.object(client, "_iter_api_keys", return_value=["first-key", "second-key"]),
                     ):
                         results = await client.search("query", 1)
                     self.assertEqual(len(results), 1)
-                    self.assertEqual(session.post.call_count, 2)
                     auth_header = "Authorization" if client_type is AnySearchEngine else "x-api-key"
                     auth_prefix = "Bearer " if client_type is AnySearchEngine else ""
                     self.assertEqual(
@@ -480,51 +468,30 @@ class SearchApiProtocolTests(unittest.IsolatedAsyncioTestCase):
                         [f"{auth_prefix}first-key", f"{auth_prefix}second-key"],
                     )
 
-    async def test_http_empty_json_and_exception_failures_retry(self) -> None:
+    async def test_invalid_responses_and_transport_errors_do_not_repeat_paid_requests(self) -> None:
         for client_type in (AnySearchEngine, ExaEngine):
-            for bad_response in (
-                response_context(status=429),
-                response_context(raw=""),
-                response_context(raw="not-json"),
-            ):
-                with self.subTest(client=client_type.__name__):
-                    rows = [{"url": "https://example.com/a", "title": "Good"}]
-                    body = anysearch_body(rows) if client_type is AnySearchEngine else {"results": rows}
-                    context, session = session_context(bad_response, response_context(body))
-                    client = client_type({"api_keys": ["first-key", "second-key"]})
-                    with (
-                        patch("aiohttp.ClientSession", return_value=context),
-                        patch.object(
-                            client,
-                            "_iter_api_keys",
-                            return_value=["first-key", "second-key"],
-                        ),
-                    ):
-                        self.assertEqual(len(await client.search("query", 1)), 1)
-                    self.assertEqual(session.post.call_count, 2)
-
-    async def test_exception_and_all_invalid_rows_retry_next_key(self) -> None:
-        for client_type in (AnySearchEngine, ExaEngine):
-            exception = response_context()
-            exception.__aenter__.side_effect = TimeoutError("do not log this message")
             bad_rows = [None, {"url": "invalid"}]
             bad_body = anysearch_body(bad_rows) if client_type is AnySearchEngine else {"results": bad_rows}
-            for failed in (exception, response_context(bad_body)):
-                with self.subTest(client=client_type.__name__):
-                    rows = [{"url": "https://example.com/a", "title": "Good"}]
-                    body = anysearch_body(rows) if client_type is AnySearchEngine else {"results": rows}
-                    context, session = session_context(failed, response_context(body))
+            malformed_bodies = [None, [], {}, {"results": {}}, {"data": []}, {"code": -1}, {"code": "0"}, bad_body]
+            failures = [
+                *(response_context(body) for body in malformed_bodies),
+                *(response_context(status=code) for code in (307, 400, 422, 503)),
+                response_context(raw=""),
+                response_context(raw="not-json"),
+                TimeoutError("do not log this message"),
+            ]
+            for index, failure in enumerate(failures):
+                with self.subTest(client=client_type.__name__, index=index):
+                    context, session = session_context(failure, response_context({}))
                     client = client_type({"api_keys": ["first-key", "second-key"]})
-                    with (
-                        patch("aiohttp.ClientSession", return_value=context),
-                        patch.object(
-                            client,
-                            "_iter_api_keys",
-                            return_value=["first-key", "second-key"],
-                        ),
-                    ):
-                        self.assertEqual(len(await client.search("query", 1)), 1)
-                    self.assertEqual(session.post.call_count, 2)
+                    with patch("aiohttp.ClientSession", return_value=context):
+                        self.assertEqual(await client.search("query", 1), [])
+                    session.post.assert_called_once()
+
+    async def test_blank_query_does_not_open_a_session(self) -> None:
+        with patch("aiohttp.ClientSession", side_effect=AssertionError("blank query")):
+            for client_type in (AnySearchEngine, ExaEngine):
+                self.assertEqual(await client_type({"api_keys": ["key"]}).search("   ", 2), [])
 
     async def test_anysearch_invalid_configured_key_never_falls_back_to_anonymous(self) -> None:
         context, session = session_context(response_context({"code": -1}, status=401))
@@ -563,7 +530,7 @@ class SearchApiProtocolTests(unittest.IsolatedAsyncioTestCase):
                 output = "\n".join(captured.output)
                 for value in ("private-user", "private-password", "private-secret"):
                     self.assertNotIn(value, output)
-        http_error.__aenter__.return_value.text.assert_not_awaited()
+        http_error.__aenter__.return_value.content.iter_chunked.assert_not_called()
 
 
 if __name__ == "__main__":

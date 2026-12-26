@@ -1,23 +1,21 @@
-import json
-import logging
-from typing import Any, Dict, List, Optional
+from __future__ import annotations
 
-import aiohttp
+from typing import Any
 
-from .base import ApiKeyMixin, BaseSearchEngine, SearchResult, mask_api_key
-
-logger = logging.getLogger(__name__)
+from ..core.urls import is_http_url
+from .api_base import JsonApiEngine, as_rows, as_text
+from .base import SearchResult, tidy_text
 
 
-class ExaEngine(BaseSearchEngine, ApiKeyMixin):
+class ExaEngine(JsonApiEngine):
     """Return Exa search excerpts without local crawling or synthesis."""
 
+    KEY_HEADER = "x-api-key"
     BASE_URL = "https://api.exa.ai"
     SEARCH_ENDPOINT = "/search"
 
-    def __init__(self, config: Optional[Dict[str, Any]] = None) -> None:
+    def __init__(self, config: dict[str, Any] | None = None) -> None:
         super().__init__(config)
-        self._init_api_keys(self.config)
         self.search_type = self.config.get("search_type") or "auto"
         self.include_highlights = self.config.get("include_highlights", True)
         self.include_text = self.config.get("include_text", False)
@@ -44,19 +42,19 @@ class ExaEngine(BaseSearchEngine, ApiKeyMixin):
             raise ValueError("Exa lite does not support max_age_hours or livecrawl_timeout_ms.")
         self._base_payload = self._prepare_options()
 
-    def _string_list(self, field: str) -> List[str]:
+    def _string_list(self, field: str) -> list[str]:
         value = self.config.get(field) or []
         if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
             raise ValueError(f"Exa {field} must be a list of strings.")
         return list(dict.fromkeys(item.strip() for item in value if item.strip()))
 
-    def _build_payload(self, query: str, limit: int) -> Dict[str, Any]:
+    def _build_payload(self, query: str, limit: int) -> dict[str, Any]:
         return {**self._base_payload, "query": query, "numResults": limit}
 
-    def _prepare_options(self) -> Dict[str, Any]:
-        contents: Dict[str, Any] = {"highlights": self.include_highlights}
+    def _prepare_options(self) -> dict[str, Any]:
+        contents: dict[str, Any] = {"highlights": self.include_highlights}
         if self.include_highlights:
-            highlight_options: Dict[str, Any] = {}
+            highlight_options: dict[str, Any] = {}
             highlights_query = str(self.config.get("highlights_query") or "").strip()
             if highlights_query:
                 highlight_options["query"] = highlights_query
@@ -71,7 +69,7 @@ class ExaEngine(BaseSearchEngine, ApiKeyMixin):
         if self.livecrawl_timeout_ms:
             contents["livecrawlTimeout"] = self.livecrawl_timeout_ms
 
-        payload: Dict[str, Any] = {"type": self.search_type, "contents": contents}
+        payload: dict[str, Any] = {"type": self.search_type, "contents": contents}
         for config_field, api_field in (
             ("category", "category"),
             ("start_published_date", "startPublishedDate"),
@@ -94,92 +92,31 @@ class ExaEngine(BaseSearchEngine, ApiKeyMixin):
             payload["additionalQueries"] = self.additional_queries
         return payload
 
-    async def search(self, query: str, num_results: int) -> List[SearchResult]:
-        api_keys = self._iter_api_keys()
-        if not api_keys:
-            logger.warning("Exa API key is not configured; skip Exa search.")
+    async def search(self, query: str, num_results: int) -> list[SearchResult]:
+        query = as_text(query)
+        if not query:
             return []
-
-        configured_limit = max(1, min(int(self.max_results), 100))
-        requested_limit = num_results if num_results > 0 else configured_limit
-        limit = max(1, min(requested_limit, configured_limit))
-        payload = self._build_payload(query, limit)
-        timeout = aiohttp.ClientTimeout(total=self.TIMEOUT)
-
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            for api_key in api_keys:
-                headers = {
-                    "Content-Type": "application/json",
-                    "Accept": "application/json",
-                    "x-api-key": api_key,
-                }
-                try:
-                    async with session.post(
-                        f"{self.BASE_URL}{self.SEARCH_ENDPOINT}",
-                        json=payload,
-                        headers=headers,
-                        proxy=self.proxy,
-                    ) as response:
-                        if response.status >= 400:
-                            logger.warning(
-                                "Exa request failed: status=%s, key=%s",
-                                response.status,
-                                mask_api_key(api_key),
-                            )
-                            continue
-                        response_text = await response.text()
-                        data = json.loads(response_text)
-                except Exception as exc:
-                    logger.warning(
-                        "Exa request failed: exception=%s, key=%s",
-                        type(exc).__name__,
-                        mask_api_key(api_key),
-                    )
-                    continue
-
-                if not isinstance(data, dict) or data.get("error"):
-                    continue
-                items = data.get("results")
-                if not isinstance(items, list):
-                    continue
-                if not items:
-                    return []
-
-                results: List[SearchResult] = []
-                seen_urls = set()
-                for item in items:
-                    if not isinstance(item, dict):
-                        continue
-                    raw_url = item.get("url")
-                    url = raw_url.strip() if isinstance(raw_url, str) else ""
-                    if url in seen_urls or not self._is_valid_url(url) or any(char.isspace() for char in url):
-                        continue
-                    raw_title = item.get("title")
-                    title = self.tidy_text(raw_title) if isinstance(raw_title, str) else ""
-                    highlights = item.get("highlights")
-                    excerpts = (
-                        [text.strip() for text in highlights if isinstance(text, str) and text.strip()]
-                        if isinstance(highlights, list)
-                        else []
-                    )
-                    raw_text = item.get("text")
-                    text = raw_text.strip() if isinstance(raw_text, str) else ""
-                    content = text if self.include_text and text else "\n".join(excerpts) or text
-                    preview = self.tidy_text(content[:500])
-                    seen_urls.add(url)
-                    results.append(
-                        SearchResult(
-                            title=title or url,
-                            url=url,
-                            snippet=preview,
-                            abstract=preview,
-                            rank=len(results),
-                            content=content,
-                        )
-                    )
-                    if len(results) == limit:
-                        break
-                if results:
-                    return results
-
-        return []
+        limit = self._limit(num_results)
+        data = await self._request_json(self.BASE_URL + self.SEARCH_ENDPOINT, payload=self._build_payload(query, limit))
+        if not isinstance(data, dict) or data.get("error"):
+            return []
+        results: list[SearchResult] = []
+        seen: set[str] = set()
+        for item in as_rows(data.get("results")):
+            if not isinstance(item, dict):
+                continue
+            url = as_text(item.get("url"))
+            if url in seen or not is_http_url(url):
+                continue
+            title = tidy_text(item.get("title")) or url
+            text = as_text(item.get("text"))
+            content = text
+            if not self.include_text or not text:
+                highlights = (as_text(value) for value in as_rows(item.get("highlights")))
+                content = "\n".join(filter(None, highlights)) or text
+            preview = tidy_text(content[:500])
+            seen.add(url)
+            results.append(SearchResult(title, url, preview, abstract=preview, content=content, rank=len(results)))
+            if len(results) == limit:
+                break
+        return results
