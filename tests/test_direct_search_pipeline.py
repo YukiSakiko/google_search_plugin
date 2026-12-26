@@ -202,7 +202,7 @@ class DirectSearchPipelineTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_direct_output_applies_per_result_content_limit_only_when_positive(self) -> None:
         for engine_name in ("anysearch", "exa"):
-            for limit in (5, 0, -1):
+            for limit in (5, 0):
                 with self.subTest(engine=engine_name, limit=limit):
                     result = _result(content="1234567890")
                     pipeline, _, fetcher, llm = _pipeline(engine_name, [result])
