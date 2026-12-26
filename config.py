@@ -7,13 +7,19 @@
 import json
 from collections.abc import Mapping
 from datetime import datetime
-from typing import Literal, cast, get_args
+from typing import Literal, cast
 
 from pydantic import field_validator, model_validator
 
 from maibot_sdk import Field, PluginConfigBase
 
-from .search_engines.registry import ENGINE_SPECS
+from .config_migration import (
+    ENGINE_LABELS,
+    LEGACY_ENGINE_ORDER as LEGACY_ENGINE_ORDER,
+    EngineId,
+    legacy_engine_order,
+    migrate_backend,
+)
 
 # ---------------------------------------------------------------------------
 # Sections
@@ -21,29 +27,7 @@ from .search_engines.registry import ENGINE_SPECS
 
 PLUGIN_VERSION = "4.2.4"
 
-# 顺序即旧版的后备顺序；已有配置升级时只把原首选引擎移到开头。
-EngineId = Literal[
-    "deepseek",
-    "tavily",
-    "webz",
-    "anysearch",
-    "exa",
-    "keenable",
-    "you",
-    "you_news",
-    "google",
-    "bing",
-    "duckduckgo",
-    "sogou",
-]
-LEGACY_ENGINE_ORDER: tuple[EngineId, ...] = get_args(EngineId)
-# 行内下拉框直接显示保存值；这些名称同时也是配置文件中的稳定值。
-ENGINE_LABELS: dict[EngineId, str] = {name: ENGINE_SPECS[name].label for name in LEGACY_ENGINE_ORDER}
 _ENGINE_IDS = {label: engine for engine, label in ENGINE_LABELS.items()}
-
-
-def legacy_engine_order(default_engine: EngineId = "bing") -> list[EngineId]:
-    return [default_engine, *(engine for engine in LEGACY_ENGINE_ORDER if engine != default_engine)]
 
 
 class PluginSection(PluginConfigBase):
@@ -165,9 +149,7 @@ class SearchBackendSection(PluginConfigBase):
     @model_validator(mode="before")
     @classmethod
     def fill_missing_engine_order(cls, value: object) -> object:
-        if isinstance(value, Mapping) and "engine_order" not in value:
-            return {**value, "engine_order": legacy_engine_order(value.get("default_engine", "bing"))}
-        return value
+        return migrate_backend(value) if isinstance(value, Mapping) else value
 
     @field_validator("engine_order")
     @classmethod

@@ -21,7 +21,8 @@ from typing import Any, ClassVar, Mapping, Optional
 from maibot_sdk import Command, ConfigWidget, ConfigWidgetState, MaiBotPlugin, Tool
 from maibot_sdk.types import ToolParameterInfo, ToolParamType
 
-from .config import GoogleSearchPluginConfig, legacy_engine_order
+from .config import GoogleSearchPluginConfig
+from .config_migration import build_legacy_upgrade_template, migrate_raw_config
 from .config_ui import build_config_ui_schema
 from .pipelines.content_fetcher import ContentFetcher
 from .pipelines.engine_chain import EngineChain
@@ -35,8 +36,6 @@ from .pipelines.zhihu_extractor import ZhihuExtractor
 from .translators.nbnhhsh import NbnhhshTranslator
 
 ALLOWED_TAVILY_TOPICS = frozenset({"general", "news"})
-_API_KEY_PROVIDERS = ("tavily", "you", "deepseek")
-_LEGACY_ENGINE_ORDER_MARKER = ("__legacy_engine_order__",)
 
 
 class GoogleSearchPlugin(MaiBotPlugin):
@@ -154,50 +153,12 @@ class GoogleSearchPlugin(MaiBotPlugin):
             raise ValueError(f"未知配置页操作: {action_id}")
 
     def get_default_config(self) -> dict[str, Any]:
-        """为先补齐默认值的旧宿主保留配置迁移所需的信息。"""
-        # 只扩展宿主使用的实例入口；SDK 归一化仍使用干净的 build_default_config()。
-        defaults = super().get_default_config()
-        # 只有宿主模板使用内部占位；归一化后才保存实际顺序。
-        defaults["search_backend"]["engine_order"] = list(_LEGACY_ENGINE_ORDER_MARKER)
-        for provider in _API_KEY_PROVIDERS:
-            defaults["engines"][f"{provider}_api_key"] = ""
-        return defaults
+        return build_legacy_upgrade_template(super().get_default_config())
 
     def normalize_plugin_config(self, config_data: Mapping[str, Any] | None) -> tuple[dict[str, Any], bool]:
-        """在 SDK 合并默认值之前迁移旧顺序和单密钥配置。"""
-        raw_config = dict(config_data) if config_data is not None else {}
-        source_backend = raw_config.get("search_backend")
-        if isinstance(source_backend, Mapping) and (
-            "engine_order" not in source_backend
-            or source_backend["engine_order"] == list(_LEGACY_ENGINE_ORDER_MARKER)
-        ):
-            raw_config["search_backend"] = {
-                **source_backend,
-                "engine_order": legacy_engine_order(source_backend.get("default_engine", "bing")),
-            }
-        source_engines = raw_config.get("engines")
-        if not isinstance(source_engines, Mapping):
-            normalized, changed = super().normalize_plugin_config(raw_config)
-            return normalized, changed or normalized != config_data
-
-        engines = dict(source_engines)
-        for provider in _API_KEY_PROVIDERS:
-            old_field = f"{provider}_api_key"
-            old_key = engines.pop(old_field, "")
-            if not isinstance(old_key, str):
-                raise ValueError(f"engines.{old_field} 必须是字符串")
-            old_key = old_key.strip()
-            if not old_key:
-                continue
-            list_field = f"{provider}_api_keys"
-            keys = engines.get(list_field, [])
-            if not isinstance(keys, list):
-                raise ValueError(f"engines.{list_field} 必须是密钥列表")
-            if not any(isinstance(key, str) and key.strip() == old_key for key in keys):
-                engines[list_field] = [*keys, old_key]
-        raw_config["engines"] = engines
-        normalized, changed = super().normalize_plugin_config(raw_config)
-        return normalized, changed or normalized != config_data
+        raw, migrated = migrate_raw_config(config_data)
+        normalized, changed = super().normalize_plugin_config(raw)
+        return normalized, changed or migrated
 
     # 运行时组件:在 on_load / on_config_update 中装配
     _engine_chain: Optional[EngineChain]

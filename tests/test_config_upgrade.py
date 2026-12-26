@@ -291,9 +291,16 @@ class RunnerConfigUpgradeTests(unittest.TestCase):
         normalized = self.runner._apply_plugin_config(self.meta)
         persisted = self.read_persisted_config()
         self.assertEqual(persisted, normalized)
+        # 当前 Runner 迁移后会再次按兼容模板补齐空字段，旧密钥只能出现在列表中。
+        runtime = self.plugin.get_plugin_config_data()
+        contents = self.config_path.read_text(encoding="utf-8")
         for provider in ("tavily", "you", "deepseek"):
-            self.assertNotIn(f"{provider}_api_key", persisted["engines"])
+            self.assertEqual(persisted["engines"].get(f"{provider}_api_key", ""), "")
+            self.assertNotIn(f"{provider}_api_key", runtime["engines"])
+            self.assertEqual(contents.count(raw["engines"][f"{provider}_api_key"]), 1)
+        self.assertIn("# Preserve this user comment.", contents)
         self.assert_user_values_preserved(persisted)
+        self.assert_user_values_preserved(runtime)
         self.assert_new_engine_defaults(persisted)
 
     def test_omitted_lens_wait_uses_default_without_rewriting_user_config(self) -> None:
