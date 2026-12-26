@@ -1,0 +1,98 @@
+"""图片格式识别、像素校验与上传预处理。CPU 密集操作由调用方在线程中执行。"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import struct
+import zlib
+from io import BytesIO
+
+from PIL import Image, ImageOps
+
+_MAX_PIXELS = 64_000_000
+_UPLOAD_EDGE = 1280
+_UPLOAD_BYTES = 256_000
+_AVIF_BRANDS = (b"avif", b"avis")
+
+
+def compute_image_hash(image_bytes: bytes) -> str:
+    return hashlib.sha256(image_bytes).hexdigest()
+
+
+def detect_image_mime_and_ext(image_bytes: bytes) -> tuple[str, str]:
+    """只看文件头，用于提前丢弃网页、错误响应等；完整性仍需由解码器验证。"""
+    if image_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png", "png"
+    if image_bytes.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg", "jpg"
+    if image_bytes.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif", "gif"
+    if image_bytes.startswith(b"RIFF") and image_bytes[8:12] == b"WEBP":
+        return "image/webp", "webp"
+    if image_bytes.startswith(b"BM"):
+        return "image/bmp", "bmp"
+    if image_bytes[4:8] == b"ftyp":
+        major = image_bytes[8:12]
+        if major in _AVIF_BRANDS:
+            return "image/avif", "avif"
+        if major in (b"mif1", b"msf1"):
+            end = min(int.from_bytes(image_bytes[:4], "big"), len(image_bytes), 64)
+            if any(image_bytes[i : i + 4] in _AVIF_BRANDS for i in range(16, end - 3, 4)):
+                return "image/avif", "avif"
+    return "", ""
+
+
+class _TooManyPixels(ValueError):
+    pass
+
+
+def _read_image(data: bytes, *, resize: bool) -> tuple[str, bytes]:
+    mime, _ = detect_image_mime_and_ext(data)
+    if not mime:
+        raise ValueError("不是支持的图片格式")
+    fmt = mime.partition("/")[2].upper()
+    try:
+        with BytesIO(data) as buf:
+            # PNG 的 verify 检查块和 CRC，其他格式需要真正解码才能发现截断。
+            if fmt == "PNG":
+                with Image.open(buf, formats=[fmt]) as png:
+                    png.verify()
+                buf.seek(0)
+            with Image.open(buf, formats=[fmt]) as picture:
+                if picture.width * picture.height > _MAX_PIXELS:
+                    raise _TooManyPixels("图片像素过多")
+                if not resize or (len(data) <= _UPLOAD_BYTES and max(picture.size) <= _UPLOAD_EDGE):
+                    picture.load()
+                    return mime, data
+                picture.thumbnail((_UPLOAD_EDGE, _UPLOAD_EDGE), Image.Resampling.LANCZOS)
+                ImageOps.exif_transpose(picture, in_place=True)
+                with BytesIO() as out:
+                    if picture.has_transparency_data:
+                        with picture.convert("RGBA") as rgba, Image.new("RGB", picture.size, "white") as rgb:
+                            rgb.paste(rgba, mask=rgba.getchannel("A"))
+                            rgb.save(out, "JPEG", quality=85)
+                    else:
+                        with picture.convert("RGB") as rgb:
+                            rgb.save(out, "JPEG", quality=85)
+                    return "image/jpeg", out.getvalue()
+    except _TooManyPixels:
+        raise
+    except (OSError, SyntaxError, ValueError, struct.error, zlib.error, Image.DecompressionBombError):
+        raise ValueError("无法读取图片文件") from None
+
+
+def verify_image_data(data: bytes) -> str:
+    """验证受支持的图片首帧并返回实际 MIME 类型。"""
+    return _read_image(data, resize=False)[0]
+
+
+def prepare_upload(data: bytes) -> bytes:
+    """反搜只上传小图；大图缩放并应用 EXIF 方向，透明处铺白底。"""
+    return _read_image(data, resize=True)[1]
+
+
+def encode_image(data: bytes) -> tuple[str, str]:
+    """给 Maisaka 返回原始字节，避免重编码破坏透明度或动画。"""
+    mime = verify_image_data(data)
+    return base64.b64encode(data).decode("ascii"), mime

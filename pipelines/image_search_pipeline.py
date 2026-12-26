@@ -9,16 +9,15 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import logging
 import random
 import time
 from collections import deque
 from typing import TYPE_CHECKING, Literal, Optional
 
+from ..core.image_media import encode_image
 from ..search_engines.bing import BingEngine
 from ..search_engines.duckduckgo import DuckDuckGoEngine
-from ..search_engines.reverse_image.base import verify_image_data
 from ..search_engines.sogou import SogouEngine
 from ..search_engines.you import YouImagesEngine
 from .engine_chain import _build_common_cfg, _build_engine_dict
@@ -150,11 +149,10 @@ class ImageSearchPipeline:
                 resource = await fetch_public_resource(
                     url, proxy=self._backend_cfg.proxy, timeout=10, max_bytes=MAX_IMAGE_BYTES,
                 )
-                mime_type = await asyncio.to_thread(verify_image_data, resource.body)
+                b64, mime_type = await asyncio.to_thread(encode_image, resource.body)
             except (OSError, ValueError) as exc:
                 logger.debug("跳过不可用的候选图片: %s", type(exc).__name__)
                 continue
-            b64 = base64.b64encode(resource.body).decode("utf-8")
             history.append((url, time.time()))
             return ("ok", b64, url, mime_type)
         return ("all_failed", None, None, "")

@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Awaitable, NamedTuple, Optional
 
 from .public_fetch import MAX_IMAGE_BYTES, fetch_public_resource
-from ..search_engines.reverse_image.base import verify_image_data
+from ..core.image_media import prepare_upload
 from ..search_engines.reverse_image import (
     BingVisualEngine,
     GoogleLensReverseEngine,
@@ -351,7 +351,7 @@ class ReverseImagePipeline:
             logger.info("命中以图搜图缓存 (key=%s)", cache_key[:16])
             self._set_cached(url_key, cached, max_age=_URL_CACHE_MAX_SECONDS)
             return cached.text
-        await asyncio.to_thread(verify_image_data, image_bytes)
+        image_bytes = await asyncio.to_thread(prepare_upload, image_bytes)
         output = await self.search_raw(image_bytes=image_bytes, image_url=cleaned_url)
         if not output.has_useful_data:
             if output.error:
