@@ -13,9 +13,16 @@ from .compression import ResponseTooLarge, iter_decoded
 class HttpTransport:
     """跟随插件实例的生命周期，在第一个实际请求所在的事件循环创建连接池。"""
 
-    def __init__(self) -> None:
+    def __init__(self, *, trace_configs: list[aiohttp.TraceConfig] | None = None) -> None:
         self._session: aiohttp.ClientSession | None = None
         self._closed = False
+        self._traces = list(trace_configs or ())
+
+    def add_trace(self, trace: aiohttp.TraceConfig) -> None:
+        """独立诊断时在首次发出请求前挂载跟踪器。"""
+        if self._closed or self._session is not None:
+            raise RuntimeError("请在首次请求前注册 HTTP 跟踪器")
+        self._traces.append(trace)
 
     def session(self) -> aiohttp.ClientSession:
         if self._closed:
@@ -32,6 +39,7 @@ class HttpTransport:
                 timeout=aiohttp.ClientTimeout(total=20, sock_connect=5),
                 trust_env=False,
                 cookie_jar=aiohttp.DummyCookieJar(),
+                trace_configs=self._traces,
                 headers={"Accept-Encoding": "gzip, deflate, br"},
                 auto_decompress=False,
             )
