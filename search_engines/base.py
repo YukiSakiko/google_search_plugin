@@ -2,15 +2,16 @@ import base64
 import logging
 import random
 import re
-import warnings
-from bs4 import BeautifulSoup, MarkupResemblesLocatorWarning
+import unicodedata
+from bs4 import BeautifulSoup
 import aiohttp
 from dataclasses import dataclass
 from typing import List, Optional, Dict, Any
 import urllib.parse
 from urllib.parse import urlparse, urljoin, parse_qs
 
-warnings.filterwarnings("ignore", category=MarkupResemblesLocatorWarning)
+from ..core.urls import is_http_url
+
 logger = logging.getLogger(__name__)
 
 HEADERS = {
@@ -26,25 +27,15 @@ USER_AGENTS = [
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/92.0.4515.131 Safari/537.36",
 ]
 
-def _collect_api_key_values(value: Optional[Any]) -> List[str]:
-    if isinstance(value, str):
-        cleaned = value.strip()
-        return [cleaned] if cleaned else []
-    if isinstance(value, (list, tuple, set)):
-        return [item.strip() for item in value if isinstance(item, str) and item.strip()]
-    return []
-
 
 def load_api_keys(config: Dict[str, Any]) -> List[str]:
-    """仅从配置中的密钥列表读取，去除空项、首尾空白和重复密钥。"""
-    candidates = _collect_api_key_values(config.get("api_keys"))
-    seen = set()
-    unique_keys: List[str] = []
-    for key in candidates:
-        if key and key not in seen:
-            seen.add(key)
-            unique_keys.append(key)
-    return unique_keys
+    """仅读取配置中的密钥，去除空项、首尾空白和重复值。"""
+    values = config.get("api_keys")
+    if isinstance(values, str):
+        values = [values]
+    if not isinstance(values, (list, tuple, set)):
+        return []
+    return list(dict.fromkeys(key.strip() for key in values if isinstance(key, str) and key.strip()))
 
 
 class ApiKeyMixin:
@@ -68,16 +59,18 @@ class ApiKeyMixin:
 
 
 def mask_api_key(api_key: Optional[str]) -> str:
-    if not api_key:
-        return "<empty>"
-    value = str(api_key)
-    if len(value) <= 4:
-        return "*" * len(value)
-    if len(value) <= 8:
-        return f"{value[:2]}***{value[-2:]}"
-    return f"{value[:4]}***{value[-4:]}"
+    return "<configured>" if api_key else "<empty>"
 
-@dataclass
+
+def tidy_text(text: str) -> str:
+    """规范化标题和摘要中的空白，保留直接返回给 Planner 的原始正文。"""
+    if not isinstance(text, str) or not text:
+        return ""
+    text = unicodedata.normalize("NFC", text).replace("\u200b", " ").replace("\u2060", " ")
+    return " ".join(text.split())
+
+
+@dataclass(slots=True)
 class SearchResult:
     title: str
     url: str
@@ -87,15 +80,16 @@ class SearchResult:
     content: str = ""
     published_at: str = ""
 
+
 class BaseSearchEngine:
     """搜索引擎基类"""
-    
+
     config: Dict[str, Any]
     TIMEOUT: int
     max_results: int
     headers: Dict[str, str]
     proxy: Optional[str]
-    
+
     def __init__(self, config: Optional[Dict[str, Any]] = None) -> None:
         self.config = config or {}
         self.TIMEOUT = self.config.get("timeout", 10)
@@ -105,10 +99,10 @@ class BaseSearchEngine:
 
     def _set_selector(self, selector: str) -> str:
         """获取页面元素选择器
-        
+
         Args:
             selector: 选择器名称
-            
+
         Returns:
             CSS选择器字符串
         """
@@ -116,10 +110,10 @@ class BaseSearchEngine:
 
     async def _get_next_page(self, query: str) -> str:
         """获取搜索页面HTML
-        
+
         Args:
             query: 搜索查询
-            
+
         Returns:
             HTML内容
         """
@@ -127,11 +121,11 @@ class BaseSearchEngine:
 
     async def _get_html(self, url: str, data: Optional[Dict[str, Any]] = None) -> str:
         """获取HTML内容
-        
+
         Args:
             url: 目标URL
             data: POST数据（可选）
-            
+
         Returns:
             HTML字符串
         """
@@ -152,74 +146,8 @@ class BaseSearchEngine:
                     resp.raise_for_status()
                     return await resp.text()
 
-    def tidy_text(self, text: str) -> str:
-        """清理文本，包含Unicode字符规范化
-
-        Args:
-            text: 原始文本
-
-        Returns:
-            清理后的文本
-        """
-        if not text:
-            return ""
-
-        # 规范化Unicode字符，将各种空格字符统一为标准空格
-        import unicodedata
-
-        # 将Unicode文本规范化为NFC形式
-        text = unicodedata.normalize('NFC', text)
-
-        # 替换各种Unicode空格字符为标准空格
-        unicode_spaces = [
-            '\u00A0',  # 不间断空格
-            '\u2002',  # en space
-            '\u2003',  # em space
-            '\u2009',  # thin space
-            '\u200A',  # hair space
-            '\u200B',  # 零宽空格
-            '\u2060',  # 字符连接符
-            '\u3000',  # 全角空格
-        ]
-
-        for unicode_space in unicode_spaces:
-            text = text.replace(unicode_space, ' ')
-
-        # 常规文本清理
-        text = text.strip().replace("\n", " ").replace("\r", " ")
-
-        # 合并多个空格为单个空格
-        while "  " in text:
-            text = text.replace("  ", " ")
-
-        return text
-
-    def _is_valid_url(self, url: str) -> bool:
-        """验证URL是否有效
-
-        Args:
-            url: 待验证的URL字符串
-
-        Returns:
-            URL是否有效
-        """
-        if not url or not isinstance(url, str):
-            return False
-
-        try:
-            parsed = urlparse(url)
-            # 检查协议是否为http或https
-            if parsed.scheme not in ['http', 'https']:
-                return False
-            # 检查是否有域名
-            if not parsed.netloc:
-                return False
-            # 过滤掉javascript等非网页链接
-            if url.lower().startswith(('javascript:', 'mailto:', 'tel:', 'ftp:')):
-                return False
-            return True
-        except Exception:
-            return False
+    tidy_text = staticmethod(tidy_text)
+    _is_valid_url = staticmethod(is_http_url)
 
     def _normalize_url(self, url_raw: str, base_url: str = "") -> str:
         """规范化URL处理
@@ -257,7 +185,7 @@ class BaseSearchEngine:
             except Exception:
                 pass
 
-            if base_url and not url.startswith(('http://', 'https://')):
+            if base_url and not url.startswith(("http://", "https://")):
                 url = urljoin(base_url, url)
 
             if self._is_valid_url(url):
@@ -269,11 +197,11 @@ class BaseSearchEngine:
 
     async def search(self, query: str, num_results: int) -> List[SearchResult]:
         """执行搜索
-        
+
         Args:
             query: 搜索查询
             num_results: 期望的结果数量
-            
+
         Returns:
             搜索结果列表
         """
@@ -317,4 +245,3 @@ class BaseSearchEngine:
         except Exception as e:
             logger.error(f"Error in search for query {query}: {e}", exc_info=True)
             return []
-
