@@ -126,13 +126,14 @@ class ApiKeyConfigTests(unittest.TestCase):
         engines = _configured_engines()
         backend = SearchBackendSection()
         chain = EngineChain(engines, backend)
-        images = ImageSearchPipeline(engines_cfg=engines, backend_cfg=backend)
+        images = ImageSearchPipeline(engines_cfg=engines, backend_cfg=backend, engine_chain=chain)
         self.assertEqual(chain.tavily.api_keys, engines.tavily_api_keys)
         self.assertEqual(chain.anysearch.api_keys, engines.anysearch_api_keys)
         self.assertEqual(chain.exa.api_keys, engines.exa_api_keys)
         self.assertEqual(chain.deepseek.api_keys, engines.deepseek_api_keys)
         self.assertEqual(chain.webz.api_keys, engines.webz_api_keys)
-        for client in (chain.you, chain.you_news, chain.you_contents, images.you_images):
+        self.assertIs(images._chain.get_engine("you_images"), chain.you_images)
+        for client in (chain.you, chain.you_news, chain.you_contents, chain.you_images):
             with self.subTest(client=type(client).__name__):
                 self.assertEqual(client.api_keys, engines.you_api_keys)
                 self.assertTrue(client.has_api_keys())
