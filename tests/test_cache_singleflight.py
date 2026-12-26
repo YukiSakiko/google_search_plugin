@@ -86,6 +86,29 @@ class CacheTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await pending, "old")
         self.assertEqual(cache.get("q"), "new")
 
+    async def test_cancelled_loader_returning_from_cleanup_cannot_overwrite_replacement(self):
+        cache = AsyncTTLCache()
+        started, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def interrupted():
+            started.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                cleaning.set()
+                await release.wait()
+                return "old"
+
+        pending = asyncio.create_task(cache.get_or_create("q", interrupted))
+        await started.wait()
+        pending.cancel()
+        await cleaning.wait()
+        self.assertEqual(await cache.get_or_create("q", AsyncMock(return_value="new")), "new")
+        release.set()
+        with self.assertRaises(asyncio.CancelledError):
+            await pending
+        self.assertEqual(cache.get("q"), "new")
+
     async def test_negative_and_disabled_cache(self):
         cache = AsyncTTLCache()
         load = AsyncMock(return_value="")

@@ -108,7 +108,14 @@ class AsyncTTLCache(Generic[K, V]):
 
                 async def load() -> V:
                     result = await factory()
-                    if ticket[0] == self._epoch and cache_if(result):
+                    # loader 可能在清理时吞掉取消信号，旧请求此时已让位给同键的新请求。
+                    owner = self._inflight.get(ticket)
+                    if (
+                        ticket[0] == self._epoch
+                        and owner is not None
+                        and owner.task is asyncio.current_task()
+                        and cache_if(result)
+                    ):
                         self.put(key, result, ttl=ttl(result) if callable(ttl) else ttl)
                     return result
 
