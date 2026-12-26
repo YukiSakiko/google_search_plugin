@@ -1,0 +1,170 @@
+"""公网下载在受控 HTTP 服务上跑真实套接字和压缩流，不依赖外部网络。"""
+
+import asyncio
+import gzip
+import socket
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+from yarl import URL
+
+from plugins.google_search_plugin.pipelines import public_fetch as public
+
+
+class AddressTests(unittest.IsolatedAsyncioTestCase):
+    async def test_literal_addresses_blocked_before_connecting_even_with_proxy(self):
+        for host in (
+            "127.0.0.1",
+            "127.1",
+            "2130706433",
+            "0177.0.0.1",
+            "10.0.0.1",
+            "169.254.169.254",
+            "192.168.1.1",
+            "198.18.0.1",
+            "224.0.0.1",
+            "[::1]",
+            "[::ffff:7f00:1]",
+            "[2002:7f00:1::]",
+            "[2001:db8::1]",
+            "localhost",
+            "sub.localhost",
+            "user:pass@example.org",
+        ):
+            for proxy in (None, "http://fixture.invalid"):
+                with self.subTest(host=host, proxy=proxy), patch.object(public.aiohttp, "ClientSession") as factory:
+                    with self.assertRaises(public.PublicFetchError):
+                        await public.fetch_public_resource(f"http://{host}/", proxy=proxy, timeout=1, max_bytes=512)
+                    factory.return_value.__aenter__.return_value.get.assert_not_called()
+
+    async def test_resolver_keeps_only_verified_dual_stack_records_and_rejects_mixed_answers(self):
+        records = [
+            (socket.AF_INET6, socket.SOCK_STREAM, 0, "", ("2606:4700:4700::1111", 443, 0, 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("1.1.1.1", 443)),
+        ]
+        resolver = public._PublicResolver()
+        with patch.object(asyncio.get_running_loop(), "getaddrinfo", AsyncMock(return_value=records)) as dns:
+            result = await resolver.resolve("example.com", 443)
+            self.assertEqual([record["host"] for record in result], ["2606:4700:4700::1111", "1.1.1.1"])
+            self.assertEqual([record["family"] for record in result], [socket.AF_INET6, socket.AF_INET])
+            self.assertTrue(all(record["flags"] & socket.AI_NUMERICHOST for record in result))
+            records.append((socket.AF_INET, socket.SOCK_STREAM, 0, "", ("169.254.169.254", 443)))
+            with self.assertRaisesRegex(public.PublicFetchError, "不是公网"):
+                await resolver.resolve("example.com", 443)
+            self.assertEqual(dns.await_count, 2)
+
+    async def test_unsupported_mime_rejected_without_body_read(self):
+        for mime in ("video/mp4", "application/pdf", "application/octet-stream"):
+            response = MagicMock(status=200, content_type=mime)
+            with self.subTest(mime=mime), patch.object(public.aiohttp, "ClientSession") as factory:
+                session = MagicMock()
+                factory.return_value.__aenter__.return_value = session
+                session.get.return_value.__aenter__.return_value = response
+                with self.assertRaisesRegex(public.PublicFetchError, "类型"):
+                    await public.fetch_public_resource(
+                        "https://example.com/", proxy=None, timeout=1, max_bytes=256, allowed_types=public.HTML_TYPES
+                    )
+                response.content.iter_chunked.assert_not_called()
+                self.assertFalse(factory.call_args.kwargs["auto_decompress"])
+                self.assertFalse(factory.call_args.kwargs["trust_env"])
+
+    async def test_image_headers_checked_across_chunks_with_early_abort(self):
+        async def invalid():
+            yield b"<!doctype html>" * 5
+            self.fail("should not consume the next block")
+
+        async def valid():
+            yield b"\x89PN"
+            yield b"G\r\n\x1a\n" + b"x" * 60
+
+        response = SimpleNamespace(headers={}, content_length=None, content=MagicMock())
+        response.content.iter_chunked.return_value = invalid()
+        with self.assertRaisesRegex(public.PublicFetchError, "图片"):
+            await public._read_body(response, 256, True)
+        response.content.iter_chunked.return_value = valid()
+        self.assertTrue((await public._read_body(response, 256, True)).startswith(b"\x89PNG"))
+
+
+class DownloadIntegrationTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        app = web.Application()
+        self.received = []
+        app.router.add_get("/{path}", self.serve)
+        server = TestServer(app, host="127.0.0.1")
+        await server.start_server()
+        self.addAsyncCleanup(server.close)
+        self.origin = f"http://fixture.invalid:{server.port}"
+        self.pool = public.PublicFetchPool()
+        self.addAsyncCleanup(self.pool.aclose)
+
+        async def fixture_dns(url: URL):
+            # 只为本进程的测试域名提供本地地址，后续重定向仍走生产入口和公网检查。
+            self.assertEqual(url.raw_host, "fixture.invalid")
+            self.assertEqual(url.port, server.port)
+            return ["127.0.0.1"]
+
+        self.dns = self.enterContext(patch.object(public, "_public_addresses", side_effect=fixture_dns))
+
+    async def serve(self, request):
+        self.received.append((request.path, request.headers, request.transport))
+        if request.path == "/redirect":
+            raise web.HTTPFound("/body", headers={"Set-Cookie": "secret=private"})
+        if request.path == "/private":
+            raise web.HTTPFound("http://10.0.0.1/internal")
+        if request.path == "/loop":
+            raise web.HTTPFound("/loop")
+        if request.path == "/large":
+            response = web.StreamResponse(headers={"Content-Type": "text/html"})
+            await response.prepare(request)
+            await response.write(b"0" * 2000)
+            return response
+        text = ("正文" * (10000 if request.path == "/bomb" else 50)).encode()
+        return web.Response(
+            body=gzip.compress(text), headers={"Content-Type": "text/html; charset=utf-8", "Content-Encoding": "gzip"}
+        )
+
+    async def download(self, path):
+        return await public.fetch_public_resource(
+            self.origin + path,
+            proxy=None,
+            timeout=3,
+            max_bytes=1024,
+            allowed_types=public.HTML_TYPES,
+            pool=self.pool,
+        )
+
+    async def test_redirect_preserves_host_reuses_conn_and_never_replays_cookie(self):
+        resource = await self.download("/redirect")
+        self.assertEqual(resource.body.decode(), "正文" * 50)
+        self.assertEqual(resource.charset, "utf-8")
+        self.assertEqual(resource.content_type, "text/html")
+        self.assertEqual([row[0] for row in self.received], ["/redirect", "/body"])
+        self.assertNotIn("Cookie", self.received[1][1])
+        self.assertNotIn("Authorization", self.received[1][1])
+        self.assertEqual(self.received[1][1]["Host"], self.origin.split("//")[1])
+        self.assertIs(self.received[0][2], self.received[1][2])
+        self.assertEqual(self.dns.await_count, 1)
+
+    async def test_redirect_to_local_network_and_redirect_loop_stopped(self):
+        with self.assertRaisesRegex(public.PublicFetchError, "不是公网"):
+            await self.download("/private")
+        self.assertEqual(len(self.received), 1)
+        with self.assertRaisesRegex(public.PublicFetchError, "次数"):
+            await self.download("/loop")
+        self.assertEqual(len(self.received), 7)
+
+    async def test_bounds_chunked_and_decompressed_body(self):
+        for path in ("/large", "/bomb"):
+            with self.subTest(path=path), self.assertRaisesRegex(public.PublicFetchError, "过大"):
+                await self.download(path)
+
+    async def test_pool_refuses_requests_after_close(self):
+        await self.download("/body")
+        session = self.pool.session()
+        await self.pool.aclose()
+        self.assertTrue(session.closed)
+        with self.assertRaises(RuntimeError):
+            await self.download("/body")

@@ -1,82 +1,203 @@
-"""Bounded downloads for URLs supplied by users or image search providers."""
+"""公网网页和图片共用的有界下载。每一跳只能连接已验证的地址。"""
 
 from __future__ import annotations
 
 import asyncio
 import ipaddress
 import socket
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from typing import Any
 
 import aiohttp
 from yarl import URL
 
+from ..core.compression import InvalidEncoding, ResponseTooLarge, iter_decoded
+from ..core.urls import is_http_url
+
 MAX_IMAGE_BYTES = 15 * 1024 * 1024
+MAX_HTML_BYTES = 2 * 1024 * 1024
+HTML_TYPES = frozenset({"text/html", "application/xhtml+xml", "text/plain"})
+_PUBLIC_V6 = ipaddress.IPv6Network("2000::/3")
+_DEFAULT_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
 
 
 class PublicFetchError(ValueError):
-    """A public resource could not be retrieved safely."""
+    """无法安全下载公网资源。"""
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class PublicResource:
     body: bytes
     content_type: str
     charset: str | None
 
 
-async def _public_addresses(url: URL) -> list[str]:
+def _check_ip(value: str) -> str:
+    addr = ipaddress.ip_address(value)
+    if (
+        not addr.is_global
+        or addr.is_multicast
+        or addr.is_reserved
+        or (isinstance(addr, ipaddress.IPv6Address) and (addr not in _PUBLIC_V6 or addr.sixtofour or addr.teredo))
+    ):
+        raise PublicFetchError("目标不是公网地址")
+    return str(addr)
+
+
+def _check_target(url: URL) -> str:
     host = url.raw_host
-    if url.scheme not in {"http", "https"} or not host or "@" in url.raw_authority or "%" in host:
+    if not host or not is_http_url(str(url)) or "%" in host:
         raise PublicFetchError("只支持不含账户信息的公网图片或网页地址")
+    if host.rstrip(".") == "localhost" or host.rstrip(".").endswith(".localhost"):
+        raise PublicFetchError("目标不是公网地址")
+    # TCPConnector 对字面 IP 不经过 resolver，非标准数字写法也不能交给系统二次解释。
+    if ":" in host or host.replace(".", "").isdigit():
+        _check_ip(host)
+    return host
+
+
+async def _public_addresses(url: URL) -> list[str]:
+    host = _check_target(url)
     records = await asyncio.get_running_loop().getaddrinfo(host, url.port, type=socket.SOCK_STREAM)
-    addresses = []
-    for _, _, _, _, sockaddr in records:
-        addr = ipaddress.ip_address(sockaddr[0])
-        if (
-            not addr.is_global
-            or addr.is_multicast
-            or (isinstance(addr, ipaddress.IPv6Address) and (addr not in _PUBLIC_V6 or addr.sixtofour or addr.teredo))
-        ):
-            raise PublicFetchError("目标不是公网地址")
-        if str(addr) not in addresses:
-            addresses.append(str(addr))
+    addresses = list(dict.fromkeys(_check_ip(sockaddr[0]) for _, _, _, _, sockaddr in records))
     if not addresses:
         raise PublicFetchError("无法解析公网地址")
     return addresses
 
 
-_PUBLIC_V6 = ipaddress.IPv6Network("2000::/3")
+class _PublicResolver(aiohttp.abc.AbstractResolver):
+    """直连仅将本次校验过的地址交给连接器，保留双栈并发拨号和原始 TLS 主机名。"""
+
+    async def resolve(self, host: str, port: int = 0, family: int = socket.AF_UNSPEC) -> list[dict[str, Any]]:
+        addresses = await _public_addresses(URL.build(scheme="https", host=host, port=port))
+        return [
+            {
+                "hostname": host,
+                "host": ip,
+                "port": port,
+                "family": socket.AF_INET6 if ":" in ip else socket.AF_INET,
+                "proto": socket.IPPROTO_TCP,
+                "flags": socket.AI_NUMERICHOST | socket.AI_NUMERICSERV,
+            }
+            for ip in addresses
+        ]
+
+    async def close(self) -> None:
+        pass
+
+
+def _new_session(proxy: str | None) -> aiohttp.ClientSession:
+    return aiohttp.ClientSession(
+        trust_env=False,
+        cookie_jar=aiohttp.DummyCookieJar(),
+        auto_decompress=False,
+        connector=aiohttp.TCPConnector(
+            # 代理隧道按 IP 建立，不能让不同的域名复用同一条 TLS 连接。
+            force_close=bool(proxy),
+            resolver=None if proxy else _PublicResolver(),
+            use_dns_cache=False,
+            happy_eyeballs_delay=0.25,
+            limit=12,
+            limit_per_host=6,
+        ),
+    )
+
+
+class PublicFetchPool:
+    """仅供不携带凭证的公网下载使用，与服务商 API 连接完全隔离。"""
+
+    def __init__(self, proxy: str | None = None) -> None:
+        self.proxy = proxy or None
+        self._session: aiohttp.ClientSession | None = None
+        self._closed = False
+
+    def session(self) -> aiohttp.ClientSession:
+        if self._closed:
+            raise RuntimeError("公网下载会话已关闭")
+        if self._session is None:
+            self._session = _new_session(self.proxy)
+        return self._session
+
+    async def aclose(self) -> None:
+        self._closed = True
+        if self._session is not None:
+            await self._session.close()
+            self._session = None
+
+
+@asynccontextmanager
+async def _session_scope(proxy: str | None, pool: PublicFetchPool | None):
+    if pool is None:
+        async with _new_session(proxy) as session:
+            yield session
+    else:
+        if pool.proxy != (proxy or None):
+            raise PublicFetchError("公网下载代理与连接池配置不一致")
+        yield pool.session()
+
+
+async def _read_body(response: aiohttp.ClientResponse, max_bytes: int, image_only: bool) -> bytes:
+    if response.content_length is not None and response.content_length > max_bytes:
+        raise PublicFetchError("下载内容过大")
+    data = bytearray()
+    chunks = response.content.iter_chunked(65536)
+    pending_header = image_only
+    async for block in iter_decoded(chunks, response.headers.get("Content-Encoding"), max_bytes):
+        data.extend(block)
+        if pending_header and len(data) >= 64:
+            _check_image(data)
+            pending_header = False
+    if pending_header:
+        _check_image(data)
+    return bytes(data)
+
+
+def _check_image(data: bytearray) -> None:
+    from ..core.image_media import detect_image_mime_and_ext
+
+    if not detect_image_mime_and_ext(bytes(data[:64]))[0]:
+        raise PublicFetchError("下载内容不是支持的图片")
 
 
 async def fetch_public_resource(
-    url: str, *, proxy: str | None, timeout: int, max_bytes: int, user_agent: str = "Mozilla/5.0"
+    url: str,
+    *,
+    proxy: str | None,
+    timeout: float,
+    max_bytes: int,
+    user_agent: str = _DEFAULT_UA,
+    allowed_types: frozenset[str] | None = None,
+    image_only: bool = False,
+    pool: PublicFetchPool | None = None,
 ) -> PublicResource:
-    """Pin each hop to its checked IP, keeping the original HTTP Host and TLS SNI."""
-    target = URL(url)
+    """限制每跳地址、重定向次数、总耗时及传输与解压后的大小。"""
+    if not is_http_url(url) or max_bytes <= 0 or timeout <= 0:
+        raise PublicFetchError("公网下载地址或限制无效")
     try:
-        async with (
-            asyncio.timeout(timeout),
-            aiohttp.ClientSession(
-                trust_env=False,
-                cookie_jar=aiohttp.DummyCookieJar(),
-                auto_decompress=False,
-                connector=aiohttp.TCPConnector(force_close=True),
-                timeout=aiohttp.ClientTimeout(total=None, sock_connect=min(4, timeout), sock_read=timeout),
-            ) as session,
-        ):
+        target = URL(url)
+        limits = aiohttp.ClientTimeout(total=None, sock_connect=min(4, timeout), sock_read=timeout)
+        async with asyncio.timeout(timeout), _session_scope(proxy, pool) as session:
             for _ in range(6):
-                addresses = await _public_addresses(target)
-                for index, ip in enumerate(addresses):
-                    # Use the numeric target for proxy requests too: never let the
-                    # proxy look up the untrusted name independently after validation.
-                    headers = {"Host": target.raw_authority, "User-Agent": user_agent, "Accept-Encoding": "identity"}
+                host = _check_target(target)
+                # 代理只接收经过本地公网校验的数字目标，防止转发时再次解析到私网。
+                destinations = [target.with_host(ip) for ip in await _public_addresses(target)] if proxy else [target]
+                headers = {
+                    "Host": target.raw_authority,
+                    "User-Agent": user_agent,
+                    "Accept-Encoding": "gzip, deflate, br",
+                }
+                for index, destination in enumerate(destinations):
                     try:
                         async with session.get(
-                            target.with_host(ip),
+                            destination,
                             headers=headers,
                             proxy=proxy or None,
-                            server_hostname=target.raw_host,
+                            server_hostname=host,
                             allow_redirects=False,
+                            timeout=limits,
                         ) as response:
                             if response.status in {301, 302, 303, 307, 308}:
                                 location = response.headers.get("Location")
@@ -86,19 +207,17 @@ async def fetch_public_resource(
                                 break
                             if response.status != 200:
                                 raise PublicFetchError(f"下载失败（HTTP {response.status}）")
-                            if response.headers.get("Content-Encoding", "identity").lower() != "identity":
-                                raise PublicFetchError("不支持该响应的压缩方式")
-                            if response.content_length is not None and response.content_length > max_bytes:
-                                raise PublicFetchError("下载内容过大")
-                            data = bytearray()
-                            async for chunk in response.content.iter_chunked(65536):
-                                if len(data) + len(chunk) > max_bytes:
-                                    raise PublicFetchError("下载内容过大")
-                                data.extend(chunk)
-                            return PublicResource(bytes(data), response.content_type, response.charset)
+                            if allowed_types is not None and response.content_type not in allowed_types:
+                                raise PublicFetchError("不支持该响应的内容类型")
+                            body = await _read_body(response, max_bytes, image_only)
+                            return PublicResource(body, response.content_type, response.charset)
                     except (aiohttp.ClientConnectorError, aiohttp.ServerTimeoutError):
-                        if index == len(addresses) - 1:
+                        if index == len(destinations) - 1:
                             raise
             raise PublicFetchError("重定向次数过多")
-    except (aiohttp.ClientError, OSError, TimeoutError) as exc:
-        raise PublicFetchError("无法连接到公网资源") from exc
+    except PublicFetchError:
+        raise
+    except (InvalidEncoding, ResponseTooLarge) as exc:
+        raise PublicFetchError(str(exc)) from None
+    except (aiohttp.ClientError, OSError, ValueError):
+        raise PublicFetchError("无法连接到公网资源") from None
