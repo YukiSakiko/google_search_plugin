@@ -39,7 +39,8 @@ class AsyncTTLCache(Generic[K, V]):
         self._weigh = weigh
         self._weight = 0
         self._data: OrderedDict[K, tuple[V, float, int]] = OrderedDict()
-        self._inflight: dict[K, _Flight[V]] = {}
+        self._epoch = 0
+        self._inflight: dict[tuple[int, K], _Flight[V]] = {}
         self._limit = max_inflight
         self._space = asyncio.Event()
         self._closed = False
@@ -99,19 +100,20 @@ class AsyncTTLCache(Generic[K, V]):
             value = self.get(key)
             if value is not None:
                 return value
-            flight = self._inflight.get(key)
+            ticket = self._epoch, key
+            flight = self._inflight.get(ticket)
             if flight is not None:
                 break
             if len(self._inflight) < self._limit:
 
                 async def load() -> V:
                     result = await factory()
-                    if cache_if(result):
+                    if ticket[0] == self._epoch and cache_if(result):
                         self.put(key, result, ttl=ttl(result) if callable(ttl) else ttl)
                     return result
 
                 flight = _Flight(asyncio.create_task(load()))
-                self._inflight[key] = flight
+                self._inflight[ticket] = flight
                 break
             self._space.clear()
             await self._space.wait()
@@ -122,25 +124,28 @@ class AsyncTTLCache(Generic[K, V]):
         finally:
             flight.users -= 1
             if not flight.users:
-                if self._inflight.get(key) is flight:
-                    del self._inflight[key]
+                if self._inflight.get(ticket) is flight:
+                    del self._inflight[ticket]
                     self._space.set()
                 if not flight.task.done():
                     flight.task.cancel()
-                # 同时取消最后一个等待者和 loader 时也要回收异常。
-                await asyncio.gather(flight.task, return_exceptions=True)
+                    await asyncio.gather(flight.task, return_exceptions=True)
+                elif not flight.task.cancelled():
+                    flight.task.exception()
 
     def clear(self) -> None:
+        """使已有值失效。在途请求仍可回复原调用方，但不能填回过期结果。"""
+        self._epoch += 1
         self._data.clear()
         self._weight = 0
-        for flight in self._inflight.values():
-            flight.task.cancel()
-        self._inflight.clear()
-        self._space.set()
 
     async def aclose(self) -> None:
         self._closed = True
-        tasks = [f.task for f in self._inflight.values()]
         self.clear()
+        tasks = [f.task for f in self._inflight.values()]
+        self._inflight.clear()
+        self._space.set()
+        for task in tasks:
+            task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)

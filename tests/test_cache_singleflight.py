@@ -70,6 +70,22 @@ class CacheTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(cache._inflight)
         await cache.aclose()
 
+    async def test_clear_during_request_prevents_stale_refill_without_cancelling_callers(self):
+        cache = AsyncTTLCache()
+        gate = asyncio.Event()
+
+        async def slow():
+            await gate.wait()
+            return "old"
+
+        pending = asyncio.create_task(cache.get_or_create("q", slow))
+        await asyncio.sleep(0)
+        cache.clear()
+        self.assertEqual(await cache.get_or_create("q", AsyncMock(return_value="new")), "new")
+        gate.set()
+        self.assertEqual(await pending, "old")
+        self.assertEqual(cache.get("q"), "new")
+
     async def test_negative_and_disabled_cache(self):
         cache = AsyncTTLCache()
         load = AsyncMock(return_value="")
