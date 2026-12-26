@@ -42,6 +42,7 @@ class ExaEngine(BaseSearchEngine, ApiKeyMixin):
             raise ValueError("Exa additional_queries requires deep-lite or deep search_type.")
         if self.search_type == "lite" and (self.max_age_hours != -2 or self.livecrawl_timeout_ms != 0):
             raise ValueError("Exa lite does not support max_age_hours or livecrawl_timeout_ms.")
+        self._base_payload = self._prepare_options()
 
     def _string_list(self, field: str) -> List[str]:
         value = self.config.get(field) or []
@@ -50,6 +51,9 @@ class ExaEngine(BaseSearchEngine, ApiKeyMixin):
         return list(dict.fromkeys(item.strip() for item in value if item.strip()))
 
     def _build_payload(self, query: str, limit: int) -> Dict[str, Any]:
+        return {**self._base_payload, "query": query, "numResults": limit}
+
+    def _prepare_options(self) -> Dict[str, Any]:
         contents: Dict[str, Any] = {"highlights": self.include_highlights}
         if self.include_highlights:
             highlight_options: Dict[str, Any] = {}
@@ -67,7 +71,7 @@ class ExaEngine(BaseSearchEngine, ApiKeyMixin):
         if self.livecrawl_timeout_ms:
             contents["livecrawlTimeout"] = self.livecrawl_timeout_ms
 
-        payload: Dict[str, Any] = {"query": query, "numResults": limit, "type": self.search_type, "contents": contents}
+        payload: Dict[str, Any] = {"type": self.search_type, "contents": contents}
         for config_field, api_field in (
             ("category", "category"),
             ("start_published_date", "startPublishedDate"),
@@ -148,7 +152,7 @@ class ExaEngine(BaseSearchEngine, ApiKeyMixin):
                         continue
                     raw_url = item.get("url")
                     url = raw_url.strip() if isinstance(raw_url, str) else ""
-                    if not self._is_valid_url(url) or any(char.isspace() for char in url) or url in seen_urls:
+                    if url in seen_urls or not self._is_valid_url(url) or any(char.isspace() for char in url):
                         continue
                     raw_title = item.get("title")
                     title = self.tidy_text(raw_title) if isinstance(raw_title, str) else ""
@@ -161,13 +165,14 @@ class ExaEngine(BaseSearchEngine, ApiKeyMixin):
                     raw_text = item.get("text")
                     text = raw_text.strip() if isinstance(raw_text, str) else ""
                     content = text if self.include_text and text else "\n".join(excerpts) or text
+                    preview = self.tidy_text(content[:500])
                     seen_urls.add(url)
                     results.append(
                         SearchResult(
                             title=title or url,
                             url=url,
-                            snippet=self.tidy_text(content),
-                            abstract=self.tidy_text(content),
+                            snippet=preview,
+                            abstract=preview,
                             rank=len(results),
                             content=content,
                         )

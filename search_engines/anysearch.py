@@ -103,7 +103,7 @@ class AnySearchEngine(BaseSearchEngine, ApiKeyMixin):
                         continue
                     raw_url = item.get("url")
                     url = raw_url.strip() if isinstance(raw_url, str) else ""
-                    if not self._is_valid_url(url) or any(char.isspace() for char in url) or url in seen_urls:
+                    if url in seen_urls or not self._is_valid_url(url) or any(char.isspace() for char in url):
                         continue
                     raw_title = item.get("title")
                     title = self.tidy_text(raw_title) if isinstance(raw_title, str) else ""
@@ -111,13 +111,14 @@ class AnySearchEngine(BaseSearchEngine, ApiKeyMixin):
                     snippet = raw_snippet.strip() if isinstance(raw_snippet, str) else ""
                     raw_content = item.get("content")
                     content = raw_content.strip() if isinstance(raw_content, str) else ""
+                    preview = self.tidy_text((snippet or content)[:500])
                     seen_urls.add(url)
                     results.append(
                         SearchResult(
                             title=title or url,
                             url=url,
-                            snippet=self.tidy_text(snippet or content),
-                            abstract=self.tidy_text(snippet or content),
+                            snippet=preview,
+                            abstract=preview,
                             rank=len(results),
                             content=content or snippet,
                         )

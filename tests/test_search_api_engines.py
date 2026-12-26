@@ -34,6 +34,30 @@ def anysearch_body(results: list[object]) -> dict:
 
 
 class SearchApiProtocolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_long_direct_body_is_kept_separately_from_a_single_short_preview(self) -> None:
+        content = "word " * 20000 + "last line"
+        for engine_type in (AnySearchEngine, ExaEngine):
+            with self.subTest(engine=engine_type.__name__):
+                rows = [{"url": "https://example.com/a", "title": "Title", "content": content, "text": content}]
+                body = anysearch_body(rows) if engine_type is AnySearchEngine else {"results": rows}
+                context, _ = session_context(response_context(body))
+                with patch("aiohttp.ClientSession", return_value=context):
+                    result, = await engine_type({"api_keys": ["key"]}).search("query", 1)
+                self.assertEqual(result.content, content)
+                self.assertEqual(result.snippet, content[:500].strip())
+                self.assertIs(result.abstract, result.snippet)
+
+    def test_exa_filter_lists_are_prepared_once_for_concurrent_requests(self) -> None:
+        domains = [f"host{i}.example.com" for i in range(1200)]
+        engine = ExaEngine({"include_domains": domains, "exclude_domains": domains})
+        with patch.object(engine, "_string_list", side_effect=AssertionError("filters parsed again")):
+            first = engine._build_payload("a", 1)
+            second = engine._build_payload("b", 3)
+        self.assertEqual((first["query"], first["numResults"]), ("a", 1))
+        self.assertEqual((second["query"], second["numResults"]), ("b", 3))
+        self.assertEqual(first["includeDomains"], domains)
+        self.assertEqual(second["excludeDomains"], domains)
+
     async def test_anysearch_anonymous_request_and_content(self) -> None:
         context, session = session_context(
             response_context(
