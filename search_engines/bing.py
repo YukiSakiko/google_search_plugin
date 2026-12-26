@@ -3,19 +3,17 @@
 from __future__ import annotations
 
 import asyncio
-import base64
-import binascii
 import json
 import logging
 import re
 import time
 from typing import Any
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import urlencode
 
 from lxml import etree
 
 from ..core.html import parse_html
-from ..core.urls import normalize_url
+from ..core.urls import decode_bing_redirect
 from .base import SearchResult, tidy_text
 from .html_base import HtmlSearchEngine, HtmlStatusError, css_class, image_url
 
@@ -47,31 +45,7 @@ class BingEngine(HtmlSearchEngine):
         self.region = self.config.get("region", "zh-CN")
         self._cooldowns: dict[tuple[str, str], float] = {}
 
-    @staticmethod
-    def _decode_bing_redirect(raw: str) -> str:
-        if not isinstance(raw, str):
-            return ""
-        url = normalize_url(raw, "https://www.bing.com" if raw.startswith(("/ck/a?", "//")) else "")
-        if not url:
-            return ""
-        parts = urlsplit(url)
-        host = parts.hostname or ""
-        if not (host == "bing.com" or host.endswith(".bing.com")) or parts.path.rstrip("/") != "/ck/a":
-            return url
-        # 只解析最外层查询串，不能提前把目标中的 %26 或 %23 还原成分隔符。
-        try:
-            target = parse_qs(parts.query, max_num_fields=128).get("u", [""])[0]
-        except ValueError:
-            return ""
-        if target.startswith("a1"):
-            token = target[2:]
-            if not re.fullmatch(r"[a-zA-Z0-9_-]+={0,2}", token):
-                return ""
-            try:
-                target = base64.urlsafe_b64decode(token + "=" * (-len(token) % 4)).decode("utf-8")
-            except (binascii.Error, UnicodeError):
-                return ""
-        return normalize_url(target)
+    _decode_bing_redirect = staticmethod(decode_bing_redirect)
 
     @staticmethod
     def _build_keywords(query: str) -> list[str]:

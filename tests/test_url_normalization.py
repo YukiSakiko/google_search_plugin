@@ -4,7 +4,7 @@ import base64
 import unittest
 from urllib.parse import urlencode
 
-from plugins.google_search_plugin.core.urls import is_http_url, normalize_url
+from plugins.google_search_plugin.core.urls import decode_bing_redirect, is_http_url, normalize_url
 from plugins.google_search_plugin.search_engines.base import BaseSearchEngine
 from plugins.google_search_plugin.search_engines.bing import BingEngine
 
@@ -59,6 +59,7 @@ class UrlTests(unittest.TestCase):
             relative = "/ck/a?p=x&u=a1" + token
             with self.subTest(target=target):
                 self.assertEqual(BingEngine._decode_bing_redirect(relative), target)
+                self.assertEqual(decode_bing_redirect(relative), target)
                 self.assertEqual(BingEngine._decode_bing_redirect("https://cn.bing.com" + relative), target)
                 self.assertEqual(
                     BingEngine._decode_bing_redirect("https://bing.com/ck/a?" + urlencode({"u": target})), target
