@@ -1,0 +1,135 @@
+"""验证顺序降级、整链时限及并发半开探测。"""
+
+from __future__ import annotations
+
+import asyncio
+import unittest
+from unittest.mock import AsyncMock, patch
+
+from plugins.google_search_plugin.config import EnginesSection, SearchBackendSection
+from plugins.google_search_plugin.pipelines.engine_chain import EngineChain
+from plugins.google_search_plugin.search_engines.base import SearchResult
+from provider_http import response_context, session_context
+
+_CLOCK = "plugins.google_search_plugin.pipelines.engine_chain.monotonic"
+_HITS = [SearchResult("result", "https://example.com", "body")]
+
+
+def _make_chain() -> EngineChain:
+    backend = SearchBackendSection(engine_order=["anysearch", "bing"])
+    chain = EngineChain(EnginesSection(anysearch_enabled=True, bing_enabled=True), backend)
+    chain.bing.search = AsyncMock(return_value=_HITS)
+    return chain
+
+
+class CircuitBreakerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_consecutive_service_failures_back_off_and_recover_after_a_probe(self) -> None:
+        chain = _make_chain()
+        chain.anysearch.search = AsyncMock(side_effect=[OSError(), OSError(), TimeoutError(), OSError(), _HITS, _HITS])
+        with patch(_CLOCK, return_value=10) as clock:
+            for _ in range(2):
+                self.assertEqual((await chain.search_with_fallback("q", 1)).engine, "bing")
+            for attempt, retry_at in enumerate((70, 190, 490), start=2):
+                clock.return_value = retry_at - 0.1
+                self.assertEqual((await chain.search_with_fallback("q", 1)).engine, "bing")
+                self.assertEqual(chain.anysearch.search.await_count, attempt)
+                clock.return_value = retry_at
+                result = await chain.search_with_fallback("q", 1)
+                self.assertEqual(result.engine, "anysearch" if attempt == 4 else "bing")
+            self.assertEqual((await chain.search_with_fallback("q", 1)).engine, "anysearch")
+        self.assertEqual(chain.anysearch.search.await_count, 6)
+
+    async def test_http_503_opens_the_circuit_but_an_empty_success_does_not(self) -> None:
+        chain = _make_chain()
+        replies = [
+            response_context(status=503),
+            response_context({"code": 0, "data": {"results": []}}),
+            response_context({"code": 0, "data": {"results": []}}),
+            response_context(status=503),
+            response_context(status=503),
+        ]
+        context, session = session_context(*replies)
+        with patch("aiohttp.ClientSession", return_value=context):
+            for i in range(6):
+                self.assertEqual((await chain.search_with_fallback(str(i), 1)).engine, "bing")
+        self.assertEqual(session.post.call_count, 5)
+
+    async def test_only_one_probe_runs_and_cancellation_releases_it(self) -> None:
+        chain = _make_chain()
+        entered = asyncio.Event()
+
+        async def block(*_):
+            entered.set()
+            await asyncio.Future()
+
+        chain.anysearch.search = AsyncMock(side_effect=OSError())
+        with patch(_CLOCK, return_value=1) as clock:
+            await chain.search_with_fallback("first", 1)
+            await chain.search_with_fallback("second", 1)
+            clock.return_value = 100
+            chain.anysearch.search = AsyncMock(side_effect=block)
+            probe = asyncio.create_task(chain.search_with_fallback("probe", 1))
+            await asyncio.wait_for(entered.wait(), 1)
+            try:
+                other = await asyncio.wait_for(chain.search_with_fallback("other", 1), 1)
+                self.assertEqual(other.engine, "bing")
+                chain.anysearch.search.assert_awaited_once()
+            finally:
+                probe.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await probe
+            chain.anysearch.search = AsyncMock(return_value=_HITS)
+            self.assertEqual((await chain.search_with_fallback("after", 1)).engine, "anysearch")
+
+    async def test_old_inflight_success_does_not_clear_a_new_cooldown(self) -> None:
+        chain = _make_chain()
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def search(query, _count):
+            if query == "old":
+                entered.set()
+                await release.wait()
+                return _HITS
+            raise TimeoutError("transient failure")
+
+        chain.anysearch.search = AsyncMock(side_effect=search)
+        old = asyncio.create_task(chain.search_with_fallback("old", 1))
+        await asyncio.wait_for(entered.wait(), 1)
+        for _ in range(2):
+            await chain.search_with_fallback("new", 1)
+        release.set()
+        self.assertEqual((await old).engine, "anysearch")
+        self.assertEqual((await chain.search_with_fallback("another", 1)).engine, "bing")
+        self.assertEqual(chain.anysearch.search.await_count, 3)
+
+    async def test_total_budget_stops_the_chain_without_parallel_requests(self) -> None:
+        backend = SearchBackendSection(engine_order=["anysearch", "bing", "sogou"], timeout=1)
+        # 缩短运行时预算，避免测试真的等待两秒。
+        backend = backend.model_copy(update={"timeout": 0.1})
+        chain = EngineChain(EnginesSection(anysearch_enabled=True), backend)
+        calls = []
+
+        async def stall(engine):
+            calls.append(("start", engine))
+            try:
+                await asyncio.Future()
+            finally:
+                calls.append(("finish", engine))
+
+        chain.sogou.search = AsyncMock(return_value=_HITS)
+
+        async def first(*_):
+            await stall("anysearch")
+
+        async def second(*_):
+            await stall("bing")
+
+        chain.anysearch.search = first
+        chain.bing.search = second
+        self.assertEqual(await asyncio.wait_for(chain.search_with_fallback("q", 1), 1), ([], ""))
+        self.assertEqual(
+            calls, [("start", "anysearch"), ("finish", "anysearch"), ("start", "bing"), ("finish", "bing")]
+        )
+        chain.sogou.search.assert_not_awaited()
+        self.assertEqual(chain._circuits["anysearch"].failures, 1)
+        self.assertEqual(chain._circuits["bing"].failures, 0)
