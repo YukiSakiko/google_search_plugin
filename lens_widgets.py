@@ -50,7 +50,7 @@ class LensWidgets:
                 "google_lens_login_reset": ConfigWidgetState(disabled=True),
             }
 
-        async with self._use_runtime() as runtime:
+        async with self._use_runtime(browser=True) as runtime:
             snap = await runtime.workers.run(runtime.reverse.google_lens.get_login_snapshot)
         state = snap["state"]
         active = bool(snap["active"])
@@ -100,7 +100,7 @@ class LensWidgets:
         }
 
     async def on_config_widget_action(self, action_id: str) -> None:
-        async with self._use_runtime() as runtime:
+        async with self._use_runtime(browser=True) as runtime:
             if not (runtime.config.reverse_image.enabled and runtime.config.reverse_image.google_lens_enabled):
                 raise RuntimeError("请先开启以图搜图和 Google Lens")
             pipeline = runtime.reverse

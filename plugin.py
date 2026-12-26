@@ -15,7 +15,7 @@ from maibot_sdk import Command, MaiBotPlugin
 from .config import GoogleSearchPluginConfig, LEGACY_ENGINE_ORDER
 from .config_migration import build_legacy_upgrade_template, migrate_raw_config
 from .config_ui import build_config_ui_schema
-from .core.runtime import PluginRuntime
+from .core.runtime import PluginRuntime, RetiredRuntimes
 from .lens_widgets import LensWidgets
 from .tool_handlers import SearchTools
 
@@ -30,16 +30,6 @@ def _component_states(cfg: GoogleSearchPluginConfig) -> dict[str, tuple[str, boo
     }
 
 
-async def _retire(old: PluginRuntime, keep: PluginRuntime | None = None) -> None:
-    """卸载回调被取消时，等待已开始的清理退出，避免丢失浏览器所有权。"""
-    cleanup = asyncio.create_task(old.aclose(keep))
-    try:
-        await asyncio.shield(cleanup)
-    except asyncio.CancelledError:
-        await cleanup
-        raise
-
-
 class GoogleSearchPlugin(SearchTools, LensWidgets, MaiBotPlugin):
     config_model = GoogleSearchPluginConfig
     config_reload_subscriptions = ("bot", "model")
@@ -48,6 +38,7 @@ class GoogleSearchPlugin(SearchTools, LensWidgets, MaiBotPlugin):
         super().__init__()
         self._lifecycle_lock = asyncio.Lock()
         self._runtime: PluginRuntime | None = None
+        self._retired = RetiredRuntimes()
         self._registered: dict[str, tuple[str, bool]] = {}
 
     @classmethod
@@ -68,12 +59,14 @@ class GoogleSearchPlugin(SearchTools, LensWidgets, MaiBotPlugin):
         return normalized, changed or migrated
 
     @asynccontextmanager
-    async def _use_runtime(self) -> AsyncIterator[PluginRuntime]:
-        async with self._lifecycle_lock:
-            runtime = self._runtime
-            if runtime is None:
-                raise RuntimeError("插件未加载")
-            runtime.acquire()
+    async def _use_runtime(self, *, browser: bool = False) -> AsyncIterator[PluginRuntime]:
+        if browser:
+            await self._retired.wait_for_browser()
+        # 同一事件循环内，读取快照并登记使用者之间不让出执行权。
+        runtime = self._runtime
+        if runtime is None:
+            raise RuntimeError("插件未加载")
+        runtime.acquire()
         try:
             yield runtime
         finally:
@@ -94,7 +87,12 @@ class GoogleSearchPlugin(SearchTools, LensWidgets, MaiBotPlugin):
             runtime, self._runtime = self._runtime, None
             self._registered.clear()
             if runtime:
-                await _retire(runtime)
+                cleanup = asyncio.create_task(self._retired.shutdown(runtime))
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError:
+                    await cleanup
+                    raise
 
     async def on_config_update(self, scope: str, config_data: dict[str, Any], version: str) -> None:
         # Runner 在回调前已将新配置注入 self.config。
@@ -114,7 +112,7 @@ class GoogleSearchPlugin(SearchTools, LensWidgets, MaiBotPlugin):
                     logger.error("配置更新失败，继续使用上一版配置 (%s)", type(exc).__name__)
                     raise RuntimeError("搜索插件配置更新失败") from None
                 self._runtime = new
-                await _retire(old, new)
+                self._retired.retire(old, new)
             await self._sync_component_states()
 
     def _effective_config(self) -> GoogleSearchPluginConfig:
@@ -167,7 +165,8 @@ class GoogleSearchPlugin(SearchTools, LensWidgets, MaiBotPlugin):
             try:
                 component = self.ctx.component
                 toggle = component.enable_component if enabled else component.disable_component
-                result = await toggle(name, kind)
+                async with asyncio.timeout(2):
+                    result = await toggle(name, kind)
             except Exception as exc:
                 logger.warning("切换 %s 启用状态失败 (%s)", name, type(exc).__name__)
                 continue

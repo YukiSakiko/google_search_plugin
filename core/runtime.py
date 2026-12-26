@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections import deque
 from functools import cached_property
 from typing import TYPE_CHECKING
 
@@ -58,6 +59,7 @@ class PluginRuntime:
         self.ctx = ctx
         self.config = cfg = config.model_copy(deep=True)
         self._active: set[asyncio.Task] = set()
+        self._closed_resources: set[str] = set()
         self._idle = asyncio.Event()
         self._idle.set()
         old = previous.config if previous else None
@@ -210,29 +212,90 @@ class PluginRuntime:
         if not self._active:
             self._idle.set()
 
+    async def wait_idle(self) -> None:
+        await self._idle.wait()
+
+    def stop_requests(self) -> None:
+        for task in tuple(self._active):
+            task.cancel()
+        # 只用于卸载的最后阶段，第三方调用忽略取消时也必须继续回收连接。
+        self._idle.set()
+
     async def aclose(self, keep: PluginRuntime | None = None) -> None:
-        """先让在途请求退出，再按依赖顺序关闭资源，不触发未使用的属性。"""
-        try:
-            async with asyncio.timeout(5):
-                await self._idle.wait()
-        except TimeoutError:
-            for task in tuple(self._active):
-                task.cancel()
+        """按依赖顺序关闭未复用的资源，不触发未使用的属性。"""
 
         async def close(name: str) -> None:
             resource = vars(self).get(name)
-            if resource is None or (keep and resource is vars(keep).get(name)):
+            if resource is None or name in self._closed_resources or (keep and resource is vars(keep).get(name)):
                 return
             try:
                 async with asyncio.timeout(10):
                     await resource.aclose()
+                self._closed_resources.add(name)
             except Exception as exc:
                 logger.warning("关闭插件资源 %s 失败 (%s)", name, type(exc).__name__)
 
+        async def close_group(*names: str) -> None:
+            results = await asyncio.gather(*(close(key) for key in names), return_exceptions=True)
+            for name, result in zip(names, results, strict=True):
+                if isinstance(result, BaseException):
+                    logger.warning("资源 %s 清理被中断 (%s)", name, type(result).__name__)
+
         try:
-            await asyncio.gather(*(close(key) for key in ("reverse", "images", "url", "search", "translator")))
-            await asyncio.gather(close("fetcher"), close("bot_name"))
-            await asyncio.gather(close("fetch_pool"), close("transport"))
+            await close_group("reverse", "images", "url", "search", "translator")
+            await close_group("fetcher", "bot_name")
+            await close_group("fetch_pool", "transport")
         finally:
             if keep is None:
                 self.workers.close()
+
+
+class RetiredRuntimes:
+    """按配置切换顺序回收旧实例，避免较新的实例关闭早先请求仍在使用的共享资源。"""
+
+    def __init__(self) -> None:
+        self._queue: deque[tuple[PluginRuntime, PluginRuntime | None]] = deque()
+        self._task: asyncio.Task[None] | None = None
+
+    def retire(self, old: PluginRuntime, new: PluginRuntime) -> None:
+        self._queue.append((old, new))
+        if self._task is None or self._task.done():
+            self._task = asyncio.create_task(self._drain())
+
+    async def _drain(self) -> None:
+        while self._queue:
+            old, keep = self._queue[0]
+            await old.wait_idle()
+            await old.aclose(keep)
+            self._queue.popleft()
+
+    async def wait_for_browser(self) -> None:
+        # 新旧 Lens 可能共用一个持久化目录，仅识图和登录要等旧浏览器释放。
+        while (
+            self._task
+            and not self._task.done()
+            and any(
+                "reverse" in vars(old) and keep and vars(old)["reverse"] is not vars(keep).get("reverse")
+                for old, keep in self._queue
+            )
+        ):
+            await asyncio.shield(self._task)
+
+    async def join(self) -> None:
+        if self._task:
+            await asyncio.shield(self._task)
+
+    async def shutdown(self, last: PluginRuntime) -> None:
+        self._queue.append((last, None))
+        try:
+            async with asyncio.timeout(5):
+                await asyncio.gather(*(runtime.wait_idle() for runtime, _ in self._queue))
+        except TimeoutError:
+            for runtime, _ in self._queue:
+                runtime.stop_requests()
+
+        # Runner 在 on_unload 前会取消插件的后台任务，队列中的未完成项必须继续清理。
+        if self._task:
+            await asyncio.gather(self._task, return_exceptions=True)
+        await self._drain()
+        self._task = None

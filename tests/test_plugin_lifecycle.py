@@ -65,6 +65,7 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         translator = old.translator
         self.raw["models"]["temperature"] = 0.15
         await self.update()
+        await self.plugin._retired.join()
         current = self.plugin._runtime
         self.assertIsNot(old_search, current.search)
         self.assertIs(old.reverse, current.reverse)
@@ -115,6 +116,7 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(old, self.plugin._runtime)
         old.reverse.aclose.assert_not_awaited()
         await self.update()
+        await self.plugin._retired.join()
         old.reverse.aclose.assert_awaited_once()
         self.ctx.component.disable_component.assert_awaited_once_with("reverse_image_search", "tool")
 
@@ -167,6 +169,65 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await request)["content"], "done")
         await stop
         self.assertTrue(session.closed)
+
+    async def test_reload_allows_new_requests_while_old_snapshot_is_draining(self):
+        old = self.plugin._runtime
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def respond(question, **kwargs):
+            if question == "first":
+                started.set()
+                await release.wait()
+            return question
+
+        old.search = SimpleNamespace(run=respond, aclose=AsyncMock())
+        first = asyncio.create_task(self.plugin.handle_web_search("first"))
+        await asyncio.wait_for(started.wait(), 1)
+        try:
+            self.raw["translation"]["max_retries"] = 2
+            await asyncio.wait_for(self.update(), 1)
+            self.assertIs(self.plugin._runtime.search, old.search)
+            second = await asyncio.wait_for(self.plugin.handle_web_search("second"), 1)
+            self.assertEqual(second["content"], "second")
+            self.raw["models"]["temperature"] = 0.2
+            await asyncio.wait_for(self.update(), 1)
+            old.search.aclose.assert_not_awaited()
+        finally:
+            release.set()
+        self.assertEqual((await first)["content"], "first")
+        await self.plugin._retired.join()
+        old.search.aclose.assert_awaited_once()
+
+    async def test_cancelled_optional_cleanup_does_not_skip_network_pools(self):
+        runtime = self.plugin._runtime
+        runtime.reverse = SimpleNamespace(aclose=AsyncMock(side_effect=asyncio.CancelledError()))
+        session = runtime.transport.session()
+        public = runtime.fetch_pool.session()
+        with self.assertLogs(level="WARNING"):
+            await self.plugin.on_unload()
+        self.assertTrue(session.closed)
+        self.assertTrue(public.closed)
+
+    async def test_runner_cancels_background_retirement_before_unload(self):
+        old = self.plugin._runtime
+        entered = asyncio.Event()
+
+        async def slow():
+            entered.set()
+            await asyncio.Future()
+
+        old.reverse = SimpleNamespace(aclose=AsyncMock(side_effect=slow))
+        self.raw["reverse_image"]["enabled"] = False
+        await self.update()
+        await asyncio.wait_for(entered.wait(), 1)
+        task = self.plugin._retired._task
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        old.reverse.aclose.side_effect = None
+        await asyncio.wait_for(self.plugin.on_unload(), 1)
+        self.assertEqual(old.reverse.aclose.await_count, 2)
+        self.assertFalse(self.plugin._retired._queue)
 
     async def test_direct_web_search_never_fetches_bot_name_and_sensitive_urls_are_not_forwarded(self):
         runtime = self.plugin._runtime

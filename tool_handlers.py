@@ -246,11 +246,12 @@ class SearchTools:
             return _error(tool, "缺少当前会话信息，无法按消息编号读取图片。")
 
         try:
-            async with self._use_runtime() as runtime:
+            async with self._use_runtime(browser=True) as runtime:
                 if not runtime.config.reverse_image.enabled:
                     return _error(tool, "以图搜图功能未启用")
+                pipeline = runtime.reverse
                 if url:
-                    return _ok(tool, await runtime.reverse.run(image_url=url))
+                    return _ok(tool, await pipeline.run(image_url=url))
                 payload = await self.ctx.maisaka.context.resolve_image(stream, source, index=image_index)
                 if not isinstance(payload, dict) or payload.get("success") is not True:
                     return _error(tool, "无法获取目标图片，请确认消息编号和图片序号。")
@@ -258,7 +259,6 @@ class SearchTools:
                 if not isinstance(image, dict):
                     return _error(tool, "宿主返回的图片数据无效。")
                 image_hash = _first_string(image.get("binary_hash"))
-                pipeline = runtime.reverse
                 if image_hash and (cached := pipeline.get_cached_image(image_hash)):
                     return _ok(tool, cached)
                 raw_b64 = image.get("binary_data_base64")
