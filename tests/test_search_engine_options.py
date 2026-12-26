@@ -104,12 +104,12 @@ class SearchEngineOptionTests(unittest.TestCase):
         )
         self.assertEqual(self.common, snapshot)
 
-    def test_default_anysearch_options_remain_empty_and_allow_anonymous_configuration(self) -> None:
+    def test_default_anysearch_is_enabled_without_an_api_key(self) -> None:
         self.assertEqual(
             _build_engine_dict("anysearch", EnginesSection(), self.common),
             {
                 **self.common,
-                "enabled": False,
+                "enabled": True,
                 "api_keys": [],
                 "tag": "",
                 "zone": "",
