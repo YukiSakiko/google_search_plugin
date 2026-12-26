@@ -1,3 +1,4 @@
+import math
 import random
 import unicodedata
 from dataclasses import dataclass
@@ -63,16 +64,19 @@ class BaseSearchEngine:
     """搜索引擎基类"""
 
     config: dict[str, Any]
-    TIMEOUT: int
+    TIMEOUT: float
     max_results: int
     proxy: str | None
 
     def __init__(self, config: dict[str, Any] | None = None) -> None:
         self.config = config or {}
-        timeout = self.config.get("timeout", 10)
-        self.TIMEOUT = timeout if timeout > 0 else 10
-        self.max_results = max(self.config.get("max_results", 10), 1)
-        self.proxy = self.config.get("proxy")
+        timeout = self.config.get("timeout") or 10
+        self.TIMEOUT = timeout if math.isfinite(timeout) and timeout > 0 else 10
+        self.max_results = min(100, max(self.config.get("max_results", 10), 1))
+        self.proxy = self.config.get("proxy") or None
+
+    def _limit(self, requested: int) -> int:
+        return min(requested, self.max_results) if requested > 0 else self.max_results
 
     tidy_text = staticmethod(tidy_text)
     _is_valid_url = staticmethod(is_http_url)

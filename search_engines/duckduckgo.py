@@ -31,7 +31,7 @@ class DuckDuckGoEngine(BaseSearchEngine):
     async def _search(self, query: str, limit: int, *, images: bool) -> list[dict]:
         if not query.strip():
             return []
-        timeout = self.TIMEOUT if self.TIMEOUT > 0 else 10
+        timeout = self.TIMEOUT
         params = {
             "max_results": limit,
             "region": self.config.get("region", "wt-wt"),
@@ -63,7 +63,7 @@ class DuckDuckGoEngine(BaseSearchEngine):
         return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
 
     async def search(self, query: str, num_results: int) -> list[SearchResult]:
-        limit = num_results if num_results > 0 else self.max_results
+        limit = self._limit(num_results)
         results = []
         seen = set()
         for row in await self._search(query, limit, images=False):
@@ -78,7 +78,7 @@ class DuckDuckGoEngine(BaseSearchEngine):
         return results
 
     async def search_images(self, query: str, num_results: int) -> list[dict[str, str]]:
-        limit = num_results if num_results > 0 else self.max_results
+        limit = self._limit(num_results)
         results = []
         seen = set()
         for row in await self._search(query, limit, images=True):

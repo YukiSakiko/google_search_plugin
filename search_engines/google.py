@@ -171,7 +171,7 @@ class GoogleEngine(HtmlSearchEngine):
         query = query.strip()
         if not query or time.monotonic() < self._blocked_until:
             return []
-        limit = num_results if num_results > 0 else self.max_results
+        limit = self._limit(num_results)
         url = self._build_url(query)
         try:
             async with asyncio.timeout(self.TIMEOUT):

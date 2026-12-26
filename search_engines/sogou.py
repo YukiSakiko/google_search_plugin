@@ -63,7 +63,7 @@ class SogouEngine(HtmlSearchEngine):
             return []
         results = []
         seen = set()
-        for idx, card in enumerate(_CARDS(root)):
+        for card in _CARDS(root):
             anchors = _TITLE(card)
             if not anchors:
                 continue
@@ -74,7 +74,7 @@ class SogouEngine(HtmlSearchEngine):
                 continue
             nodes = _SNIPPET(card)
             snippet = tidy_text(nodes[0].text_content()) if nodes else ""
-            results.append(SearchResult(title, url, snippet, snippet, idx))
+            results.append(SearchResult(title, url, snippet, snippet, len(results)))
             seen.add(url)
             if len(results) >= limit:
                 break
@@ -105,7 +105,7 @@ class SogouEngine(HtmlSearchEngine):
     async def search(self, query: str, num_results: int) -> list[SearchResult]:
         if not query.strip() or time.monotonic() < self._blocked_until:
             return []
-        limit = num_results if num_results > 0 else self.max_results
+        limit = self._limit(num_results)
         results = []
         try:
             async with asyncio.timeout(self.TIMEOUT):
@@ -119,7 +119,9 @@ class SogouEngine(HtmlSearchEngine):
             logger.info("搜狗搜索未完全成功，异常类型 %s", type(exc).__name__)
         unique = {}
         for result in results:
-            unique.setdefault(result.url, result)
+            if result.url not in unique:
+                result.rank = len(unique)
+                unique[result.url] = result
         return list(unique.values())
 
     @classmethod
@@ -159,7 +161,7 @@ class SogouEngine(HtmlSearchEngine):
         params = urlencode(
             {"query": query.strip(), "mode": 1, "start": 0, "reqType": "ajax", "reqFrom": "result", "tn": 0}
         )
-        limit = num_results if num_results > 0 else self.max_results
+        limit = self._limit(num_results)
         try:
             async with asyncio.timeout(self.TIMEOUT):
                 body = await self._get_html(f"{self.IMAGE_BASE_URL}/pics?{params}")

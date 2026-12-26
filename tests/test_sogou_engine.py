@@ -15,7 +15,16 @@ class SogouTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.workers = WorkerPool()
         self.addCleanup(self.workers.close)
-        self.engine = SogouEngine({"_workers": self.workers})
+        self.engine = SogouEngine({"_workers": self.workers, "max_results": 15})
+
+    async def test_redirect_deduplication_preserves_contiguous_rank(self):
+        source = card("/link?url=1", "1") + card("/link?url=2", "2") + card("https://site.example/", "3")
+        with (
+            patch.object(self.engine, "_get_next_page", return_value=source),
+            patch.object(self.engine, "_parse_sogou_redirect", return_value="https://example.org/"),
+        ):
+            rows = await self.engine.search("query", 5)
+        self.assertEqual([(row.title, row.rank) for row in rows], [("1", 0), ("3", 1)])
 
     async def test_captcha_does_not_trigger_more_network_requests(self):
         with patch.object(

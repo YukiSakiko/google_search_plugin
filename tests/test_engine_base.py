@@ -4,6 +4,15 @@ from plugins.google_search_plugin.search_engines.base import BaseSearchEngine, l
 
 
 class EngineBaseTests(unittest.TestCase):
+    def test_result_limit_is_positive_and_never_exceeds_configuration(self):
+        engine = BaseSearchEngine({"max_results": 3})
+        self.assertEqual([engine._limit(count) for count in (-1, 0, 1, 2, 10)], [3, 3, 1, 2, 3])
+        self.assertEqual(BaseSearchEngine({"max_results": 0})._limit(0), 1)
+        self.assertEqual(BaseSearchEngine({"max_results": 500})._limit(500), 100)
+        for invalid in (-1, 0, None, float("inf"), float("nan")):
+            with self.subTest(timeout=invalid):
+                self.assertEqual(BaseSearchEngine({"timeout": invalid}).TIMEOUT, 10)
+
     def test_normalizes_title_whitespace_and_unicode(self):
         self.assertEqual(tidy_text("  e\u0301\t\t搜索\u200b结果\u2060标题 \n 中文\u3000  "), "é 搜索 结果 标题 中文")
         self.assertEqual(tidy_text(None), "")

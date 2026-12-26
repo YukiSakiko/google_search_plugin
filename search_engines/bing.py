@@ -105,7 +105,7 @@ class BingEngine(HtmlSearchEngine):
             return []
         results = []
         seen = set()
-        for idx, card in enumerate(_CARDS(root)):
+        for card in _CARDS(root):
             anchors = _TITLE(card)
             if not anchors:
                 continue
@@ -123,7 +123,7 @@ class BingEngine(HtmlSearchEngine):
             if keywords and not any(keyword in visible for keyword in keywords):
                 continue
             seen.add(url)
-            results.append(SearchResult(title, url, snippet, snippet, idx))
+            results.append(SearchResult(title, url, snippet, snippet, len(results)))
             if len(results) >= limit:
                 break
         return results
@@ -133,7 +133,7 @@ class BingEngine(HtmlSearchEngine):
         if not query:
             return []
         keywords = self._build_keywords(query)
-        limit = num_results if num_results > 0 else self.max_results
+        limit = self._limit(num_results)
         cn, www = self.base_urls
         variants = [(cn, self.region), (www, self.region), (www, "")] if _CJK.search(query) else [(www, "")]
         failure = None
@@ -193,7 +193,7 @@ class BingEngine(HtmlSearchEngine):
     async def search_images(self, query: str, num_results: int) -> list[dict[str, str]]:
         if not query.strip():
             return []
-        limit = min(num_results if num_results > 0 else self.max_results, 150)
+        limit = self._limit(num_results)
         params = urlencode({"q": query, "first": 1, "count": limit, "cw": 1177, "ch": 826, "FORM": "HDRSC2"})
         try:
             async with asyncio.timeout(self.TIMEOUT):
