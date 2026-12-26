@@ -6,11 +6,27 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from plugins.google_search_plugin.search_engines.reverse_image import google_lens
+from plugins.google_search_plugin.pipelines.reverse_image_pipeline import _resolve_profile_dir
+from plugins.google_search_plugin.search_engines.reverse_image import browser_runtime, google_lens
 from plugins.google_search_plugin.search_engines.reverse_image.browser_runtime import BrowserSession
 
 
 class LensLoginTests(unittest.IsolatedAsyncioTestCase):
+    def test_existing_profile_is_reused_but_new_profile_lives_in_data_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin = Path(tmp) / "plugin"
+            data = Path(tmp) / "data"
+            profile = browser_runtime.default_profile_path(plugin, data)
+            self.assertEqual(profile.parent, data)
+            self.assertEqual(_resolve_profile_dir("", "SID=fixture", profile), "")
+            browser_runtime.prepare_profile_dir(profile, profile)
+            browser_runtime.remember_login(profile, profile)
+            self.assertEqual(_resolve_profile_dir("", "SID=fixture", profile), str(profile))
+            legacy = plugin / ".google_lens_profile"
+            legacy.mkdir(parents=True)
+            self.assertEqual(browser_runtime.default_profile_path(plugin, data), legacy)
+            self.assertTrue(profile.is_dir())
+
     async def test_navigation_captures_login_before_window_close_and_suppresses_stale_cookie(self):
         with tempfile.TemporaryDirectory() as tmp:
             profile = str(Path(tmp) / "profile")

@@ -20,7 +20,25 @@ import tomllib
 from pathlib import Path
 
 _PLUGIN_DIR = Path(__file__).resolve().parent.parent
-_DEFAULT_PROFILE_DIR = _PLUGIN_DIR / ".google_lens_profile"
+sys.path.insert(0, str(_PLUGIN_DIR.parents[1]))
+from plugins.google_search_plugin.search_engines.reverse_image.browser_runtime import (  # noqa: E402
+    LAUNCH_ARGS,
+    candidate_channels,
+    default_profile_path,
+    missing_browser,
+    prepare_profile_dir,
+    remember_login,
+)
+from plugins.google_search_plugin.search_engines.reverse_image.google_lens_auth import (  # noqa: E402
+    headed_launch_error,
+    has_auth_cookie,
+)
+
+_DEFAULT_PROFILE_DIR = default_profile_path(
+    _PLUGIN_DIR,
+    _PLUGIN_DIR.parents[1] / "data" / "plugins" / "xxxxx7258.google-search-plugin"
+    if _PLUGIN_DIR.parent.name == "plugins" else None,
+)
 
 
 def _load_plugin_config(config_path: Path) -> tuple[str, str, str]:
@@ -55,17 +73,18 @@ def main() -> int:
     channel = (args.channel or cfg_channel or "auto").strip().lower()
 
     try:
+        from playwright.sync_api import Error as PlaywrightError
         from playwright.sync_api import sync_playwright
     except ImportError:
         print("错误：当前 Python 环境未安装 playwright，请使用 MaiBot 的虚拟环境运行本脚本。", file=sys.stderr)
         return 1
 
-    Path(profile_dir).mkdir(parents=True, exist_ok=True)
+    prepare_profile_dir(Path(profile_dir), _DEFAULT_PROFILE_DIR)
     print(f"持久化目录: {profile_dir}")
     print("代理：已配置" if proxy else "代理：未启用")
     print(f"浏览器内核: {channel}")
 
-    candidates = [None] if channel == "chromium" else ([channel, None] if channel in {"chrome", "msedge"} else ["chrome", "msedge", None])
+    candidates = candidate_channels(channel)
 
     with sync_playwright() as p:
         context = None
@@ -75,7 +94,7 @@ def main() -> int:
                 "headless": False,
                 "locale": "zh-CN",
                 "viewport": {"width": 1280, "height": 800},
-                "args": ["--disable-blink-features=AutomationControlled"],
+                "args": LAUNCH_ARGS,
             }
             if proxy:
                 kwargs["proxy"] = {"server": proxy}
@@ -85,22 +104,42 @@ def main() -> int:
                 context = p.chromium.launch_persistent_context(user_data_dir=profile_dir, **kwargs)
                 print(f"已启动浏览器: {ch or 'playwright-chromium'}")
                 break
-            except Exception as exc:  # noqa: BLE001
+            except (PlaywrightError, OSError) as exc:
                 last_err = exc
+                if not missing_browser(exc):
+                    break
         if context is None:
-            print(f"启动浏览器失败: {last_err}", file=sys.stderr)
+            print(headed_launch_error(last_err or RuntimeError()), file=sys.stderr)
             return 1
 
-        page = context.pages[0] if context.pages else context.new_page()
-        page.goto("https://www.google.com/?hl=zh-CN", wait_until="domcontentloaded")
-        print("\n请在弹出的浏览器窗口中登录 Google 账号（可顺手试搜一次验证未触发验证码）。")
-        print("完成登录后，在终端按 Enter 键保存并关闭浏览器...")
+        logged_in = False
+
+        def check_login(*_):
+            nonlocal logged_in
+            try:
+                logged_in = has_auth_cookie(context.cookies("https://www.google.com"))
+            except PlaywrightError:
+                pass
+
         try:
-            input()
-        except EOFError:
-            pass
+            page = context.pages[0] if context.pages else context.new_page()
+            page.on("framenavigated", check_login)
+            page.goto("https://www.google.com/?hl=zh-CN", wait_until="domcontentloaded")
+            print("\n请在弹出的浏览器窗口中登录 Google 账号，完成后在终端按 Enter 键保存。")
+            try:
+                input()
+            except EOFError:
+                pass
+            check_login()
+        except PlaywrightError as exc:
+            print(f"登录页面无法访问或窗口已关闭：{type(exc).__name__}", file=sys.stderr)
         finally:
-            context.close()
+            try:
+                context.close()
+            except PlaywrightError:
+                pass
+        if logged_in:
+            remember_login(Path(profile_dir), _DEFAULT_PROFILE_DIR)
 
     print("浏览器窗口已关闭。下次识图将复用此目录，是否已登录取决于窗口中的实际操作。")
     return 0

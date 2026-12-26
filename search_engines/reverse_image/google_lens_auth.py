@@ -12,6 +12,10 @@ _AUTH_COOKIES = frozenset({"SID", "HSID", "SSID", "SAPISID", "__Secure-1PSID", "
 _LOGIN_MAX_WAIT_SECONDS = 15 * 60
 
 
+def has_auth_cookie(cookies: list[dict[str, Any]]) -> bool:
+    return any(cookie.get("name") in _AUTH_COOKIES for cookie in cookies)
+
+
 async def _authenticated(context: Any) -> bool | None:
     try:
         async with asyncio.timeout(2):
@@ -20,7 +24,7 @@ async def _authenticated(context: Any) -> bool | None:
         # 直接关窗时上下文先失效，此时保留窗口打开期间的最后一次判断。
         logger.debug("Google Lens 登录状态暂不可读：%s", type(exc).__name__)
         return None
-    return any(cookie.get("name") in _AUTH_COOKIES for cookie in cookies)
+    return has_auth_cookie(cookies)
 
 
 async def wait_for_login(

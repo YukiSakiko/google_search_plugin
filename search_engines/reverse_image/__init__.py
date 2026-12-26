@@ -1,25 +1,24 @@
-"""反向以图搜图引擎包（Google Lens / Yandex / Bing）。"""
+"""反向搜图公共入口，加载登录脚本或纯图片工具时无需引入网络客户端。"""
 
-from .base import (
-    ReverseImageMatch,
-    ReverseImageOutput,
-    compute_image_hash,
-    deduplicate_matches,
-    detect_image_mime_and_ext,
-    parse_cookie_header,
-)
-from .bing_visual import BingVisualEngine
-from .google_lens import GoogleLensReverseEngine
-from .yandex_visual import YandexVisualEngine
+from importlib import import_module
 
-__all__ = [
-    "BingVisualEngine",
-    "GoogleLensReverseEngine",
-    "ReverseImageMatch",
-    "ReverseImageOutput",
-    "YandexVisualEngine",
-    "compute_image_hash",
-    "deduplicate_matches",
-    "detect_image_mime_and_ext",
-    "parse_cookie_header",
-]
+_EXPORTS = {
+    "BingVisualEngine": "bing_visual",
+    "GoogleLensReverseEngine": "google_lens",
+    "YandexVisualEngine": "yandex_visual",
+    "ReverseImageMatch": "base",
+    "ReverseImageOutput": "base",
+    "compute_image_hash": "base",
+    "deduplicate_matches": "base",
+    "detect_image_mime_and_ext": "base",
+    "parse_cookie_header": "base",
+}
+__all__ = list(_EXPORTS)
+
+
+def __getattr__(name: str):
+    if name not in _EXPORTS:
+        raise AttributeError(name)
+    attr = getattr(import_module(f".{_EXPORTS[name]}", __name__), name)
+    globals()[name] = attr
+    return attr

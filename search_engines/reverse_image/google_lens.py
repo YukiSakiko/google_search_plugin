@@ -44,6 +44,7 @@ from .browser_runtime import (
     finish_cleanup,
     launch_session,
     prepare_profile_dir,
+    remember_login,
     remove_owned_profile,
 )
 
@@ -541,6 +542,8 @@ class GoogleLensReverseEngine:
                 await session.close()
             if detected:
                 self.profile_dir = target_dir
+                if self._default_profile_dir:
+                    await asyncio.to_thread(remember_login, Path(target_dir), Path(self._default_profile_dir))
                 self._captcha_cooldown_until = 0.0
                 self._login_state = "logged_in"
                 self._login_message = "已检测到 Google 账号登录信息并保存至本地目录。"

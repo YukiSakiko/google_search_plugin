@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Awaitable, NamedTuple, Optional
 
 from .public_fetch import MAX_IMAGE_BYTES, fetch_public_resource
 from ..core.image_media import prepare_upload
+from ..search_engines.reverse_image.browser_runtime import authenticated_profile, default_profile_path
 from ..search_engines.reverse_image import (
     BingVisualEngine,
     GoogleLensReverseEngine,
@@ -84,20 +85,14 @@ _ENGINE_LABELS = {
 }
 
 
-def _resolve_profile_dir(raw_profile_dir: str, cookies: str) -> str:
-    """解析 Google Lens 持久化目录。
-
-    - 若用户显式配置了 ``google_lens_profile_dir``，直接使用该路径；
-    - 若用户仅配置了 ``google_lens_cookies``（典型 Docker/无头服务器用法）且未填目录，
-      返回空字符串，使用纯 Cookie 注入的无盘上下文；
-    - 若两者皆为空，默认使用插件目录下的 ``.google_lens_profile`` 方便桌面端首次登录后持久化复用。
-    """
+def _resolve_profile_dir(raw_profile_dir: str, cookies: str, default: Path = _DEFAULT_PROFILE_DIR) -> str:
+    """显式目录和已完成登录的资料优先，其余仅填 Cookie 的部署使用无盘会话。"""
     cleaned = (raw_profile_dir or "").strip()
     if cleaned:
         return str(Path(cleaned).expanduser())
-    if (cookies or "").strip():
+    if (cookies or "").strip() and not authenticated_profile(default):
         return ""
-    return str(_DEFAULT_PROFILE_DIR)
+    return str(default)
 
 
 def format_reverse_image_output(
@@ -150,6 +145,7 @@ class ReverseImagePipeline:
         backend_cfg: "SearchBackendSection",
         content_fetcher: Optional["ContentFetcher"] = None,
         google_language: str = "zh-cn",
+        data_dir: Path | None = None,
     ) -> None:
         self._cfg = reverse_cfg
         self._backend = backend_cfg
@@ -158,9 +154,11 @@ class ReverseImagePipeline:
         hl = self._normalize_hl(google_language)
         proxy = (backend_cfg.proxy or "").strip() or None
         timeout = max(int(backend_cfg.timeout or 20), 10)
+        default_profile = default_profile_path(_DEFAULT_PROFILE_DIR.parent, data_dir)
         profile_dir = _resolve_profile_dir(
             reverse_cfg.google_lens_profile_dir,
             reverse_cfg.google_lens_cookies,
+            default_profile,
         )
 
         self.google_lens = GoogleLensReverseEngine(
@@ -170,7 +168,7 @@ class ReverseImagePipeline:
             language=hl,
             cookies=reverse_cfg.google_lens_cookies,
             profile_dir=profile_dir,
-            default_profile_dir=str(_DEFAULT_PROFILE_DIR),
+            default_profile_dir=str(default_profile),
             headless=bool(reverse_cfg.google_lens_headless),
             browser_channel=reverse_cfg.google_lens_browser_channel,
             overview_wait_seconds=reverse_cfg.google_lens_overview_wait_seconds,

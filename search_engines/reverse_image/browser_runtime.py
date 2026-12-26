@@ -14,6 +14,7 @@ logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
 
 _PROFILE_MARKER = ".maibot-lens-owner"
+_LOGIN_MARKER = ".maibot-lens-login"
 _PROFILE_SIGNATURE = b"google_search_plugin/lens/v1\n"
 _CLOSE_TIMEOUT = 3.0
 _START_TIMEOUT = 15.0
@@ -23,6 +24,28 @@ LAUNCH_ARGS = [
     "--disable-background-networking",
     "--disable-component-update",
 ]
+
+
+def default_profile_path(plugin_dir: Path, data_dir: Path | None) -> Path:
+    """已在用的资料目录继续原地使用，不搬动或复制用户登录信息。"""
+    legacy = plugin_dir / ".google_lens_profile"
+    if data_dir is None or legacy.is_dir():
+        return legacy
+    return data_dir / legacy.name
+
+
+def authenticated_profile(path: Path) -> bool:
+    marker = path / _LOGIN_MARKER
+    return marker.is_file() and not marker.is_symlink()
+
+
+def remember_login(path: Path, default: Path | None) -> None:
+    """仅记录用户已在插件专用目录完成登录，不在标记中写入任何账号信息。"""
+    if _is_default_profile(path, default) and (path / _PROFILE_MARKER).is_file():
+        try:
+            (path / _LOGIN_MARKER).open("xb").close()
+        except FileExistsError:
+            pass
 
 
 def _is_default_profile(path: Path, default: Path | None) -> bool:
