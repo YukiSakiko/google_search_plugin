@@ -5,13 +5,6 @@ from typing import Any
 
 from ..core.urls import is_http_url, normalize_url
 
-HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/92.0.4515.131 Safari/537.36",
-    "Accept": "*/*",
-    "Connection": "keep-alive",
-    "Accept-Language": "en-GB,en;q=0.5",
-}
-
 
 def load_api_keys(config: dict[str, Any]) -> list[str]:
     """仅读取配置中的密钥，去除空项、首尾空白和重复值。"""
@@ -72,7 +65,6 @@ class BaseSearchEngine:
     config: dict[str, Any]
     TIMEOUT: int
     max_results: int
-    headers: dict[str, str]
     proxy: str | None
 
     def __init__(self, config: dict[str, Any] | None = None) -> None:
@@ -80,7 +72,6 @@ class BaseSearchEngine:
         timeout = self.config.get("timeout", 10)
         self.TIMEOUT = timeout if timeout > 0 else 10
         self.max_results = max(self.config.get("max_results", 10), 1)
-        self.headers = HEADERS.copy()
         self.proxy = self.config.get("proxy")
 
     tidy_text = staticmethod(tidy_text)

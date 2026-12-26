@@ -1,349 +1,197 @@
-"""Google 搜索引擎实现。
+"""按地区选择 Google 搜索站点，并在单次 DOM 解析中识别结果和不透明跳转。"""
 
-基于 aiohttp + bs4 自实现,无第三方库依赖。参考 SearXNG 的 google 引擎设计:
-- CONSENT=YES+ cookie 绕过 GDPR consent 横幅(没这个会被 redirect 到 consent 页)
-- sorry.google.com / /sorry/ 路径 / 短 HTML 含 /sorry/ → 视为 CAPTCHA, 返空让上层切引擎
-- 直接使用 Opera Mini 兼容模式,避免 Chrome-like 请求拿到 JS/noscript 壳页
-- 按 language 选 subdomain (没 google.cn, 中文走 google.com.hk)
-- 参数集: q + hl + lr + client=ms-opera-mini + filter=0 + ie/oe=utf8, 不传 num (实测无效)
-"""
+from __future__ import annotations
 
+import asyncio
 import logging
-from typing import Any, Dict, List, Optional
-from urllib.parse import parse_qs, urlencode, urlparse
+import time
+from itertools import islice
+from typing import Any
+from urllib.parse import parse_qs, urlencode, urlsplit
 
-import aiohttp
-from bs4 import BeautifulSoup
+from lxml import etree
+from lxml.html import HtmlElement
 
-from .base import BaseSearchEngine, SearchResult
+from ..core.google_common import GOOGLE_INTERNAL_HOSTS, GOOGLE_SEARCH_DOMAINS, normalize_google_language
+from ..core.html import parse_html
+from ..core.urls import is_http_url
+from .base import SearchResult, tidy_text
+from .html_base import HtmlSearchEngine, HtmlStatusError, css_class
 
 logger = logging.getLogger(__name__)
-
-
-# 语言代码 → Google subdomain。无 google.cn, 中国大陆走 com.hk。
-_SUBDOMAIN_BY_LANG: Dict[str, str] = {
-    "zh-cn": "www.google.com.hk",
-    "zh-tw": "www.google.com.tw",
-    "zh-hk": "www.google.com.hk",
+_SUBDOMAIN_BY_LANG = {
+    "zh-CN": "www.google.com.hk",
+    "zh-Hans": "www.google.com.hk",
+    "zh-TW": "www.google.com.tw",
+    "zh-Hant": "www.google.com.tw",
+    "zh-HK": "www.google.com.hk",
     "ja": "www.google.co.jp",
-    "ja-jp": "www.google.co.jp",
+    "ja-JP": "www.google.co.jp",
     "ko": "www.google.co.kr",
-    "ko-kr": "www.google.co.kr",
-    "en": "www.google.com",
-    "en-us": "www.google.com",
-    "en-gb": "www.google.co.uk",
+    "ko-KR": "www.google.co.kr",
+    "en-GB": "www.google.co.uk",
 }
-
-# 内部域名: 过滤 google 自家的导航/购物/相关搜索链接
-_GOOGLE_HOSTS = (
-    "google.com", "google.co.jp", "google.com.hk", "google.com.tw",
-    "google.co.uk", "google.co.kr", "google.de", "google.fr", "googleusercontent.com",
+_OPERA_MINI_USER_AGENT = "Opera/9.80 (J2ME/MIDP; Opera Mini/8.0.35626/191.249; U; en) Presto/2.12.423 Version/12.16"
+_SNIPPET = etree.XPath(
+    f"(.//div[({css_class('ilUpNd')} and {css_class('H66NU')}) or {css_class('VwiC3b')} or {css_class('IsZvec')} or @data-sncf]"
+    f" | .//span[{css_class('aCOpRe')}])[1]"
 )
+_REDIRECTS = etree.XPath("//a[contains(@href, '/url?')]/@href")
 
 
-_OPERA_MINI_USER_AGENT = (
-    "Opera/9.80 (J2ME/MIDP; Opera Mini/8.0.35626/191.249; U; en) "
-    "Presto/2.12.423 Version/12.16"
-)
+class GoogleEngine(HtmlSearchEngine):
+    _hosts = frozenset(f"www.{host}" for host in GOOGLE_SEARCH_DOMAINS)
 
-# 摘要容器选择器。当前 Google 对 Opera Mini UA 返回的是精简版 SERP:
-# 结果卡片是 div.Gx5Zad, 摘要节点是 div.ilUpNd.H66NU(标题是 ilUpNd UFvD1,
-# 域名是 ilUpNd BamJPe, 所以必须带 H66NU 才不误取)。后面几个
-# VwiC3b / IsZvec / aCOpRe / data-sncf 是桌面版和历史版本的 class,
-# 保留下来兼容 Google 随时可能切回的另一种变体。
-_SNIPPET_SELECTOR = (
-    "div.ilUpNd.H66NU, div.VwiC3b, div.IsZvec, span.aCOpRe, div[data-sncf]"
-)
-
-# Google 偶发返回 uoh=3 的加密跳转令牌变体: /url?q=CAESbgHrOzAV... 是
-# 二进制 base64 令牌而非明文 URL, 服务端跟随重定向只会落到
-# "Redirect Notice - The previous page is sending you to an invalid url",
-# 必须重试一次换取明文 /url?q=https://... 变体。
-#
-# 判定只看 SERP 里 /url? 跳转链接的目标, 不做整页子串匹配: 查询词本身
-# 含 "uoh=" / "q=CAES" 时会被回显进 <title> 等无关位置, 整页匹配会误判成
-# 加密变体并丢弃本来可解析的结果。
-_REDIRECT_ANCHOR_SELECTOR = 'a[href*="/url?"]'
-
-
-class GoogleEngine(BaseSearchEngine):
-    """Google 搜索引擎实现"""
-
-    language: str
-
-    def __init__(self, config: Optional[Dict[str, Any]] = None) -> None:
+    def __init__(self, config: dict[str, Any] | None = None) -> None:
         super().__init__(config)
-        self.language = str(self.config.get("language") or "zh-cn").strip().lower()
+        self.language = normalize_google_language(self.config.get("language") or "")
+        self._domain = _SUBDOMAIN_BY_LANG.get(self.language, "www.google.com")
+        self._blocked_until = 0.0
 
-    def _subdomain(self) -> str:
-        return _SUBDOMAIN_BY_LANG.get(self.language, "www.google.com")
-
-    def _hl(self) -> str:
-        """界面语言, e.g. zh-cn → zh-CN, en → en。"""
-        if "-" in self.language:
-            primary, region = self.language.split("-", 1)
-            return f"{primary.strip()}-{region.strip().upper()}"
-        return self.language
-
-    def _lr(self) -> str:
-        """限定结果语言, e.g. lang_zh-CN / lang_en。"""
-        if self.language in {"zh-cn", "zh-hans"}:
-            return "lang_zh-CN"
-        if self.language in {"zh-tw", "zh-hk", "zh-hant"}:
-            return "lang_zh-TW"
-        primary = self.language.split("-", 1)[0].strip().lower()
-        return f"lang_{primary}" if primary else ""
-
-    def _build_url(self, query: str, start: int = 0) -> str:
-        params: Dict[str, str] = {
+    def _build_url(self, query: str) -> str:
+        language = self.language
+        if language in {"zh-CN", "zh-Hans"}:
+            lr = "zh-CN"
+        elif language in {"zh-TW", "zh-HK", "zh-Hant"}:
+            lr = "zh-TW"
+        else:
+            lr = language.split("-")[0]
+        params = {
             "q": query,
-            "hl": self._hl(),
+            "hl": language,
+            "lr": f"lang_{lr}",
             "ie": "utf8",
             "oe": "utf8",
             "filter": "0",
             "safe": "off",
-            "start": str(start),
             "pws": "0",
             "client": "ms-opera-mini",
         }
-        lr = self._lr()
-        if lr:
-            params["lr"] = lr
-        return f"https://{self._subdomain()}/search?{urlencode(params)}"
+        return f"https://{self._domain}/search?{urlencode(params)}"
 
-    def _is_captcha(self, status: int, final_url: str, html: str) -> bool:
-        """SearXNG 风格的 sorry 检测 + reCAPTCHA 识别。命中任一即视为被风控。"""
-        try:
-            parsed = urlparse(final_url)
-            if parsed.netloc == "sorry.google.com":
-                return True
-            if parsed.path.startswith("/sorry"):
-                return True
-        except Exception:
-            pass
-        if status == 302:
-            return True
-        # 经典短 HTML sorry 跳转
-        if len(html) < 2000 and "/sorry/" in html:
-            return True
-        # reCAPTCHA 拦截页(短 HTML 含 recaptcha sitekey / solveSimpleChallenge)
-        if len(html) < 5000 and (
-            "g-recaptcha" in html
-            or "recaptcha/enterprise" in html
-            or "solveSimpleChallenge" in html
-        ):
-            return True
-        return False
-
-    def _is_javascript_wall(self, status: int, html: str) -> bool:
-        """识别 Google 只返回 JavaScript/noscript 壳页的情况。
-
-        这类响应通常是 90KB 左右的 200 页面,标题为 Google Search,但没有
-        h3/data-ved/url?q 等可解析结果,正文主要是混淆 JS 和 noscript 提示。
-        """
-        if status != 200:
-            return False
-        low = html.lower()
-        if "<h3" in low or "data-ved" in low or "/url?q=" in low:
-            return False
-        return (
-            "<noscript>" in low
-            and "window.google" in low
-            and len(html) > 50_000
-        )
-
-    def _is_opaque_redirect(self, html: str) -> bool:
-        """识别结果外链被换成加密跳转令牌的变体。
-
-        Google 有概率(实测约 1/15)把结果外链换成 ``/url?q=CAES...&uoh=3``
-        这种二进制 base64 令牌。这类链接既不是 http(s) 也无法在无 JS 环境
-        下解出真实目标: 服务端跟随重定向只会拿到
-        "Redirect Notice - The previous page is sending you to an invalid url"。
-
-        判定只看 SERP 里实际的 /url? 跳转链接目标, 不扫整页字符串。整页
-        匹配会被查询词回显(<title>uoh=3 xxx - Google 搜索</title>)误触发,
-        那种页面结果其实是好的。同时要求"页面确实存在跳转链接", 避免在
-        没有任何 /url? 链接的页面上凭空判定。
-        """
-        soup = BeautifulSoup(html, "html.parser")
-        anchors = soup.select(_REDIRECT_ANCHOR_SELECTOR)
-        if not anchors:
-            return False
-        for anchor in anchors:
-            href = str(anchor.get("href") or "")
-            try:
-                target = parse_qs(urlparse(href).query).get("q", [""])[0]
-            except ValueError:
-                continue
-            # 明文跳转是 /url?q=https://..., 加密变体是 /url?q=CAES... 这种
-            # 不以 scheme 开头的 base64 令牌。
-            if target and not target.startswith(("http://", "https://")):
-                return True
-        return False
+    def _approved(self, url: str) -> bool:
+        return super()._approved(url) and urlsplit(url).path.rstrip("/") == "/search"
 
     async def _fetch(self, url: str) -> tuple[int, str, str]:
-        """请求 Google, 返回 (status, final_url, html)。
+        # client=ms-opera-mini 配套精简版页面，使用固定标识，避免返回需执行脚本的空页面。
+        return await self._request_html(
+            url,
+            headers={
+                "User-Agent": _OPERA_MINI_USER_AGENT,
+                "Cookie": "CONSENT=YES+",
+                "Accept-Language": f"{self.language},{self.language.split('-')[0]};q=0.9",
+            },
+        )
 
-        per-request headers, 不污染 self.headers (与 bing._fetch 同模式)。
-        cookie 必须带 CONSENT=YES+, 否则 GDPR consent 拦截会让 Google 返横幅页。
-        """
-        headers = dict(self.headers)
-        headers["User-Agent"] = _OPERA_MINI_USER_AGENT
-        hl = self._hl()
-        primary_lang = hl.split("-")[0]
-        headers["Accept-Language"] = f"{hl},{primary_lang};q=0.9"
-        headers["Referer"] = f"https://{self._subdomain()}/"
-        cookies = {"CONSENT": "YES+"}
-        async with aiohttp.ClientSession(cookies=cookies) as session:
-            async with session.get(
-                url,
-                headers=headers,
-                timeout=aiohttp.ClientTimeout(total=self.TIMEOUT),
-                proxy=self.proxy,
-                allow_redirects=True,
-            ) as resp:
-                html = await resp.text()
-                return resp.status, str(resp.url), html
+    @staticmethod
+    def _is_captcha(status: int, final_url: str, html: str) -> bool:
+        parts = urlsplit(final_url)
+        if status in {403, 429} or parts.hostname == "sorry.google.com" or parts.path.startswith("/sorry"):
+            return True
+        return (
+            len(html) < 5000
+            and "<h3" not in html
+            and any(
+                marker in html for marker in ("/sorry/", "g-recaptcha", "recaptcha/enterprise", "solveSimpleChallenge")
+            )
+        )
 
-    def _clean_url(self, raw: str) -> str:
-        """Google 把外链包成 /url?q=https://target&sa=U&ved=...&usg=...
-        其余直接返回, _is_google_internal 在外层过滤。
-        """
+    @staticmethod
+    def _is_javascript_wall(status: int, html: str) -> bool:
+        if status != 200 or len(html) <= 50_000 or "<h3" in html or "/url?q=" in html:
+            return False
+        sample = (html[:16384] + html[-4096:]).lower()
+        return "<noscript" in sample and "window.google" in sample
+
+    @classmethod
+    def _clean_url(cls, raw: str) -> str:
         if not raw:
             return ""
-        if raw.startswith("/url?") or raw.startswith("https://www.google.com/url?"):
-            try:
-                qs = parse_qs(urlparse(raw).query)
-                target = qs.get("q", [""])[0] or qs.get("url", [""])[0]
-                if target:
-                    return target
-            except Exception:
-                pass
-        return raw
-
-    def _is_google_internal(self, url: str) -> bool:
-        """过滤 google 自家域名(/search?... /maps /shopping 等导航链接)。"""
         try:
-            netloc = urlparse(url).netloc.lower()
-        except Exception:
-            return False
-        return any(netloc == h or netloc.endswith("." + h) for h in _GOOGLE_HOSTS)
+            parts = urlsplit(raw)
+            if parts.path == "/url" and (
+                not parts.netloc or parts.hostname in cls._hosts or parts.hostname in GOOGLE_SEARCH_DOMAINS
+            ):
+                params = parse_qs(parts.query, max_num_fields=128)
+                return params.get("q", [""])[0] or params.get("url", [""])[0]
+        except ValueError:
+            return ""
+        return "https:" + raw if raw.startswith("//") else raw
 
-    def _extract_snippet(self, anchor: Any) -> str:
-        """从结果 anchor 上溯找 snippet 容器, 兼容多版本 class。
+    @staticmethod
+    def _is_google_internal(url: str) -> bool:
+        host = (urlsplit(url).hostname or "").rstrip(".")
+        return any(host == domain or host.endswith("." + domain) for domain in GOOGLE_INTERNAL_HOSTS)
 
-        Opera Mini 精简版 SERP 的层级是:
-            div.Gx5Zad
-              div.sHTlR.lQigmf > a > div.rdSCGb > div.pQyidf > h3   (标题)
-              div.lQigmf > div.ilUpNd.H66NU                          (摘要)
-        摘要和标题不在同一个子树里, 所以必须从 anchor 往上逐层找,
-        直到某一层的 select_one 命中 _SNIPPET_SELECTOR 为止。
-        命中失败就返空, snippet 不是必需(title + url 够下游 ContentFetcher 抓正文)。
-        """
-        outer: Any = anchor
-        for _ in range(4):
-            outer = outer.find_parent("div")
-            if outer is None:
+    @staticmethod
+    def _extract_snippet(anchor: HtmlElement) -> str:
+        for parent in islice(anchor.iterancestors("div"), 6):
+            # 精简版摘要和标题位于不同的子树。遇到包含多个结果的容器后，不能借用邻居的摘要。
+            headings = parent.iterdescendants("h3")
+            next(headings, None)
+            if next(headings, None) is not None:
                 break
-            snippet_node = outer.select_one(_SNIPPET_SELECTOR)
-            if snippet_node:
-                return self.tidy_text(snippet_node.get_text(" ", strip=True))
+            nodes = _SNIPPET(parent)
+            if nodes:
+                return tidy_text(" ".join(nodes[0].itertext()))
+            if "Gx5Zad" in parent.classes:
+                break
         return ""
 
-    def _parse(self, html: str) -> List[SearchResult]:
-        """提取搜索结果。
-
-        策略: 找所有 h3, 顺着 parent 拿最近的 <a href>。Google SERP 历史上最稳定的
-        结构就是 "h3 永远在结果卡片里, 标题外面包一层 <a>"。class 跨版本变化大,
-        不依赖 class。
-        """
-        soup = BeautifulSoup(html, "html.parser")
-        results: List[SearchResult] = []
-        seen_urls: set[str] = set()
-
-        for idx, h3 in enumerate(soup.select("h3")):
-            anchor = h3.find_parent("a")
-            if anchor is None or not anchor.get("href"):
+    @classmethod
+    def _parse(cls, html: str, limit: int) -> tuple[list[SearchResult], bool]:
+        root = parse_html(html)
+        if root is None:
+            return [], False
+        results = []
+        seen = set()
+        for heading in root.iter("h3"):
+            anchor = next(heading.iterancestors("a"), None)
+            if anchor is None:
                 continue
-            title = self.tidy_text(h3.get_text())
-            url = self._clean_url(anchor.get("href"))
-            if not title or not url:
+            title = tidy_text(heading.text_content())
+            url = cls._clean_url(anchor.get("href", ""))
+            if not title or not is_http_url(url) or url in seen or cls._is_google_internal(url):
                 continue
-            if not url.startswith(("http://", "https://")):
-                continue
-            if self._is_google_internal(url):
-                continue
-            if url in seen_urls:
-                continue
-            seen_urls.add(url)
+            seen.add(url)
+            snippet = cls._extract_snippet(anchor)
+            results.append(SearchResult(title, url, snippet, snippet, len(results)))
+            if len(results) >= limit:
+                break
+        if results:
+            return results, False
+        # 只有实际外链变成令牌时才重试，查询词中包含 uoh=3 或 q=CAES 不算。
+        for href in _REDIRECTS(root):
+            target = cls._clean_url(href)
+            if target.startswith("CAES") or (target and not is_http_url(target) and "uoh=3" in href):
+                return [], True
+        return [], False
 
-            snippet = self._extract_snippet(anchor)
-            results.append(
-                SearchResult(title=title, url=url, snippet=snippet, abstract=snippet, rank=idx)
-            )
-        return results
-
-    async def search(self, query: str, num_results: int) -> List[SearchResult]:
-        try:
-            url = self._build_url(query)
-            logger.info("Requesting Google search URL: %s", url)
-            status, final_url, html = await self._fetch(url)
-
-            if self._is_captcha(status, final_url, html):
-                logger.warning(
-                    "Google CAPTCHA/sorry detected for query '%s' (status=%d, final_url=%s)",
-                    query, status, final_url,
-                )
-                return []
-
-            if status != 200:
-                logger.warning("Google returned status %d for query '%s'", status, query)
-                return []
-
-            if self._is_javascript_wall(status, html):
-                logger.warning(
-                    "Google JavaScript wall detected for query '%s' (html_len=%d); "
-                    "pure HTTP parsing cannot extract results from this response.",
-                    query,
-                    len(html),
-                )
-                return []
-
-            # 先解析。有结果就直接返回, 不做任何加密跳转判定 —— 解析器本身
-            # 已经过滤掉了非 http(s) 的链接, 能解析出结果就说明页面是可用的。
-            results = self._parse(html)
-
-            # 只有解析为空时才考虑加密跳转变体: 此时再看结果外链是否被换成
-            # 了 base64 令牌, 是则同 query 重试一次换取明文变体
-            # (实测 15 次里 14 次能拿到明文)。
-            if not results and self._is_opaque_redirect(html):
-                logger.warning(
-                    "Google returned opaque redirect tokens for query '%s'; retrying once",
-                    query,
-                )
-                status, final_url, html = await self._fetch(url)
-                if status != 200 or self._is_captcha(status, final_url, html):
-                    logger.warning(
-                        "Google retry failed for query '%s' (status=%d)", query, status,
-                    )
-                    return []
-                if self._is_javascript_wall(status, html):
-                    logger.warning(
-                        "Google retry hit JavaScript wall for query '%s' (html_len=%d)",
-                        query,
-                        len(html),
-                    )
-                    return []
-                results = self._parse(html)
-
-            if not results:
-                logger.warning(
-                    "Google parsed 0 results for query '%s' (html_len=%d)", query, len(html),
-                )
-            logger.info(
-                "Returning %d Google results for query '%s'", len(results[:num_results]), query,
-            )
-            return results[:num_results]
-        except Exception as exc:  # noqa: BLE001
-            logger.error("Google search error for query '%s': %s", query, exc, exc_info=True)
+    async def search(self, query: str, num_results: int) -> list[SearchResult]:
+        query = query.strip()
+        if not query or time.monotonic() < self._blocked_until:
             return []
+        limit = num_results if num_results > 0 else self.max_results
+        url = self._build_url(query)
+        try:
+            async with asyncio.timeout(self.TIMEOUT):
+                for _ in range(2):
+                    status, final_url, html = await self._fetch(url)
+                    if self._is_captcha(status, final_url, html):
+                        self._blocked_until = time.monotonic() + 300
+                        logger.warning("Google 搜索暂时需要验证，稍后再试")
+                        return []
+                    if status != 200:
+                        raise HtmlStatusError(status)
+                    if self._is_javascript_wall(status, html):
+                        self._blocked_until = time.monotonic() + 60
+                        return []
+                    results, opaque = await self._parse_in_worker(self._parse, html, limit)
+                    del html
+                    if not opaque:
+                        return results
+        except (OSError, ValueError) as exc:
+            if self.config.get("_raise_api_errors"):
+                raise
+            logger.info("Google 搜索失败，异常类型 %s", type(exc).__name__)
+        return []
