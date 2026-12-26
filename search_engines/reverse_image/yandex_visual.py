@@ -1,24 +1,15 @@
-"""Yandex Images 纯 HTTP 反向以图搜图引擎。
-
-两阶段纯 HTTP 流程（免 Cookie、免浏览器）:
-1. POST https://yandex.com/images/search?rpt=imageview&format=json 上传图片，
-   获得 ``cbirId`` 与临时公网图片 URL（``originalImageUrl``，可供下游 Bing 复用）。
-2. GET https://yandex.com/images/search?rpt=imageview&cbir_id=...&cbir_page=sites
-   解析页面 ``[data-state]`` 内的结构化 JSON（``cbirSites`` / ``cbirTags``）。
-"""
+"""Yandex Images。上传图片取得 cbirId，再读取精确匹配页面。"""
 
 from __future__ import annotations
 
-import asyncio
 import json
-import logging
 import re
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from curl_cffi import CurlMime
-from curl_cffi import requests as curl_requests
+import aiohttp
 
+from ...core.workers import run_worker
 from .base import (
     ReverseImageMatch,
     ReverseImageOutput,
@@ -29,8 +20,7 @@ from .base import (
     json_attributes,
     normalize_match_url,
 )
-
-logger = logging.getLogger(__name__)
+from .http_base import ChallengeError, HttpReverseImageEngine, ProviderError
 
 _YANDEX_SEARCH_URL = "https://yandex.com/images/search"
 _UPLOAD_REQUEST_SPEC = json.dumps({"blocks": [{"block": "b-page_type_search-by-image__link"}]})
@@ -57,26 +47,10 @@ def _is_low_quality_spam(title: str, domain: str, url: str) -> bool:
     return bool(_SPACED_CJK_SPAM_RE.search(title))
 
 
-class YandexVisualEngine:
-    """Yandex CBIR 纯 HTTP 以图搜图引擎。"""
-
-    def __init__(
-        self,
-        *,
-        enabled: bool = True,
-        proxy: str | None = None,
-        timeout: int = 20,
-        language: str = "zh-CN",
-    ) -> None:
-        self.enabled = enabled
-        self.proxy = (proxy or "").strip() or None
-        self.timeout = max(int(timeout or 20), 5)
-        self.language = (language or "zh-CN").strip()
-
-    def _proxies(self) -> dict[str, str] | None:
-        if not self.proxy:
-            return None
-        return {"http": self.proxy, "https": self.proxy}
+class YandexVisualEngine(HttpReverseImageEngine):
+    engine = "yandex"
+    label = "Yandex"
+    referer = "https://yandex.com/images/"
 
     @staticmethod
     def _is_captcha_response(final_url: str, html_text: str) -> bool:
@@ -167,116 +141,46 @@ class YandexVisualEngine:
                         break
         return deduplicate_matches(matches or similar, max_results), tags
 
-    def _search_sync(
-        self,
-        *,
-        image_bytes: bytes | None = None,
-        image_url: str = "",
-        max_results: int = 8,
-    ) -> ReverseImageOutput:
-        proxies = self._proxies()
-        headers = {
-            "Accept-Language": f"{self.language},zh;q=0.9,en;q=0.8",
-            "Referer": "https://yandex.com/images/",
-        }
-
-        cbir_id = ""
-        orig_url = (image_url or "").strip()
-
-        if image_bytes:
-            mime_type, ext = detect_image_mime_and_ext(image_bytes)
-            mp = CurlMime()
-            mp.addpart(
-                name="upfile",
-                content_type=mime_type,
-                filename=f"image.{ext}",
-                data=image_bytes,
-            )
-            upload_resp = curl_requests.post(
-                _YANDEX_SEARCH_URL,
-                params={
-                    "rpt": "imageview",
-                    "format": "json",
-                    "request": _UPLOAD_REQUEST_SPEC,
-                },
-                multipart=mp,
-                impersonate="chrome",
-                proxies=proxies,
-                headers=headers,
-                timeout=self.timeout,
-            )
-            if self._is_captcha_response(str(upload_resp.url), upload_resp.text):
-                logger.warning("Yandex 上传阶段触发验证码")
-                return ReverseImageOutput(engine="yandex", captcha_triggered=True, error="Yandex 触发人机验证")
-            if upload_resp.status_code != 200:
-                return ReverseImageOutput(engine="yandex", error=f"Yandex 上传失败 (HTTP {upload_resp.status_code})")
-            try:
-                cbir_id, uploaded_url = self._parse_upload_payload(upload_resp.json())
-            except ValueError as exc:
-                return ReverseImageOutput(engine="yandex", error=f"Yandex 上传响应 JSON 解析失败: {exc}")
-            if uploaded_url:
-                orig_url = uploaded_url
-
-        if not cbir_id and not orig_url:
-            return ReverseImageOutput(engine="yandex", error="Yandex 未获得有效 cbirId 或图片 URL")
-
-        query_params: dict[str, str] = {
-            "rpt": "imageview",
-            "cbir_page": "sites",
-        }
-        if orig_url:
-            query_params["url"] = orig_url
-        if cbir_id:
-            query_params["cbir_id"] = cbir_id
-
-        sites_resp = curl_requests.get(
-            _YANDEX_SEARCH_URL,
-            params=query_params,
-            impersonate="chrome",
-            proxies=proxies,
-            headers=headers,
-            timeout=self.timeout,
+    async def _upload_image(self, session: aiohttp.ClientSession, data: bytes) -> tuple[str, str]:
+        mime, ext = detect_image_mime_and_ext(data)
+        form = aiohttp.FormData()
+        form.add_field("upfile", data, filename=f"image.{ext}", content_type=mime)
+        response = await self.request(
+            session, _YANDEX_SEARCH_URL, form=form, max_bytes=256 * 1024,
+            params={"rpt": "imageview", "format": "json", "request": _UPLOAD_REQUEST_SPEC},
         )
-        if self._is_captcha_response(str(sites_resp.url), sites_resp.text):
-            logger.warning("Yandex 站点结果页触发验证码")
-            return ReverseImageOutput(
-                engine="yandex",
-                uploaded_image_url=orig_url,
-                captcha_triggered=True,
-                error="Yandex 触发人机验证",
-            )
-        if sites_resp.status_code != 200:
-            return ReverseImageOutput(
-                engine="yandex",
-                uploaded_image_url=orig_url,
-                error=f"Yandex 结果页请求失败 (HTTP {sites_resp.status_code})",
-            )
-
-        matches, tags = self.parse_sites_html(sites_resp.text, max_results=max_results)
-        return ReverseImageOutput(
-            engine="yandex",
-            matches=matches,
-            tags=tags,
-            uploaded_image_url=orig_url,
-        )
-
-    async def search(
-        self,
-        *,
-        image_bytes: bytes | None = None,
-        image_url: str = "",
-        max_results: int = 8,
-    ) -> ReverseImageOutput:
-        """异步执行 Yandex 反向以图搜图。"""
-        if not self.enabled:
-            return ReverseImageOutput(engine="yandex", error="Yandex 识图未启用")
+        if self._is_captcha_response(response.redirect, response.body[:12000].decode("utf-8", errors="ignore")):
+            raise ChallengeError("需要完成人机验证")
+        if response.redirect:
+            raise ProviderError("上传时服务返回了意外的跳转")
         try:
-            return await asyncio.to_thread(
-                self._search_sync,
-                image_bytes=image_bytes,
-                image_url=image_url,
-                max_results=max_results,
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Yandex 反向以图搜图异常: %s", exc)
-            return ReverseImageOutput(engine="yandex", error=str(exc))
+            return self._parse_upload_payload(json.loads(response.body))
+        except (ValueError, RecursionError):
+            raise ProviderError("无法读取上传结果") from None
+
+    @classmethod
+    def _parse_results(cls, data: bytes, max_results: int) -> ReverseImageOutput:
+        html = data.decode("utf-8", errors="replace")
+        if cls._is_captcha_response("", html):
+            raise ChallengeError("需要完成人机验证")
+        matches, tags = cls.parse_sites_html(html, max_results)
+        return ReverseImageOutput(engine=cls.engine, matches=matches, tags=tags)
+
+    async def _search(
+        self, session: aiohttp.ClientSession, image_bytes: bytes | None, image_url: str, max_results: int
+    ) -> ReverseImageOutput:
+        params = {"rpt": "imageview", "cbir_page": "sites"}
+        if image_bytes:
+            cbir_id, image_url = await self._upload_image(session, image_bytes)
+            if cbir_id:
+                params["cbir_id"] = cbir_id
+            elif not image_url:
+                raise ProviderError("上传结果中缺少图片标识")
+        if "cbir_id" not in params:
+            params["url"] = image_url
+        response = await self.request(session, _YANDEX_SEARCH_URL, params=params)
+        if response.redirect:
+            raise ProviderError("未获得对应的识图结果页")
+        output = await run_worker(self._parse_results, response.body, max_results, workers=self._workers)
+        output.uploaded_image_url = image_url
+        return output

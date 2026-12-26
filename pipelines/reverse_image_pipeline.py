@@ -13,12 +13,12 @@ import asyncio
 import logging
 import time
 from collections import OrderedDict
+from collections.abc import Awaitable
 from pathlib import Path
-from typing import TYPE_CHECKING, Awaitable, NamedTuple, Optional
+from typing import TYPE_CHECKING, NamedTuple
 
-from .public_fetch import MAX_IMAGE_BYTES, fetch_public_resource
 from ..core.image_media import prepare_upload
-from ..search_engines.reverse_image.browser_runtime import authenticated_profile, default_profile_path
+from ..core.workers import run_worker
 from ..search_engines.reverse_image import (
     BingVisualEngine,
     GoogleLensReverseEngine,
@@ -28,10 +28,15 @@ from ..search_engines.reverse_image import (
     compute_image_hash,
     deduplicate_matches,
 )
+from ..search_engines.reverse_image.browser_runtime import authenticated_profile, default_profile_path
+from .public_fetch import MAX_IMAGE_BYTES, fetch_public_resource
 
 if TYPE_CHECKING:
     from ..config import ReverseImageSection, SearchBackendSection
+    from ..core.http import HttpTransport
+    from ..core.workers import WorkerPool
     from .content_fetcher import ContentFetcher
+    from .public_fetch import PublicFetchPool
 
 logger = logging.getLogger(__name__)
 
@@ -56,7 +61,7 @@ def _stage_limits(search_timeout: int, overview_wait_seconds: int = 6) -> tuple[
     return 2 * max(timeout, 25) + 10 + overview_wait_seconds + 15, 2 * timeout + 3, timeout + 3
 
 
-def reverse_rpc_budget(cfg: "ReverseImageSection", backend: "SearchBackendSection") -> int:
+def reverse_rpc_budget(cfg: ReverseImageSection, backend: SearchBackendSection) -> int:
     lens, yandex, bing = _stage_limits(backend.timeout, cfg.google_lens_overview_wait_seconds)
     download = max(backend.content_timeout, 10)
     stages = (
@@ -141,15 +146,20 @@ class ReverseImagePipeline:
     def __init__(
         self,
         *,
-        reverse_cfg: "ReverseImageSection",
-        backend_cfg: "SearchBackendSection",
-        content_fetcher: Optional["ContentFetcher"] = None,
+        reverse_cfg: ReverseImageSection,
+        backend_cfg: SearchBackendSection,
+        content_fetcher: ContentFetcher | None = None,
         google_language: str = "zh-cn",
         data_dir: Path | None = None,
+        transport: HttpTransport | None = None,
+        fetch_pool: PublicFetchPool | None = None,
+        workers: WorkerPool | None = None,
     ) -> None:
         self._cfg = reverse_cfg
         self._backend = backend_cfg
         self._fetcher = content_fetcher
+        self._fetch_pool = fetch_pool
+        self._workers = workers
 
         hl = self._normalize_hl(google_language)
         proxy = (backend_cfg.proxy or "").strip() or None
@@ -178,12 +188,18 @@ class ReverseImagePipeline:
             proxy=proxy,
             timeout=timeout,
             language=hl,
+            user_agent=backend_cfg.user_agents[0] if backend_cfg.user_agents else "",
+            transport=transport,
+            workers=workers,
         )
         self.bing = BingVisualEngine(
             enabled=bool(reverse_cfg.bing_enabled),
             proxy=proxy,
             timeout=timeout,
             language=hl,
+            user_agent=backend_cfg.user_agents[0] if backend_cfg.user_agents else "",
+            transport=transport,
+            workers=workers,
         )
 
         self._cache: OrderedDict[str, _CacheEntry] = OrderedDict()
@@ -221,7 +237,7 @@ class ReverseImagePipeline:
     async def download_image_url(self, image_url: str) -> bytes:
         response = await fetch_public_resource(
             image_url, proxy=self._backend.proxy, timeout=max(int(self._backend.content_timeout or 10), 10),
-            max_bytes=MAX_IMAGE_BYTES,
+            max_bytes=MAX_IMAGE_BYTES, image_only=True, pool=self._fetch_pool,
         )
         return response.body
 
@@ -240,7 +256,7 @@ class ReverseImagePipeline:
     async def search_raw(
         self,
         *,
-        image_bytes: Optional[bytes] = None,
+        image_bytes: bytes | None = None,
         image_url: str = "",
     ) -> ReverseImageOutput:
         """按 Google Lens → Yandex → Bing 顺序执行以图搜图并返回原始结构。"""
@@ -265,7 +281,7 @@ class ReverseImagePipeline:
             logger.info("Google Lens 未返回有效结果（captcha=%s），准备降级至纯 HTTP 引擎", lens_out.captcha_triggered)
 
         # 2. Yandex（纯 HTTP，免 Cookie；同时可产出临时公网图 URL 供 Bing 复用）
-        yandex_out: Optional[ReverseImageOutput] = None
+        yandex_out: ReverseImageOutput | None = None
         shared_image_url = (image_url or "").strip()
         if self.yandex.enabled and (image_bytes or shared_image_url):
             attempted += 1
@@ -282,7 +298,7 @@ class ReverseImagePipeline:
                 errors.append(f"Yandex: {yandex_out.error}")
 
         # 3. Bing Visual Search（纯 HTTP 兜底或补充，当 Yandex 结果不足 3 条时触发）
-        bing_out: Optional[ReverseImageOutput] = None
+        bing_out: ReverseImageOutput | None = None
         if self.bing.enabled and shared_image_url:
             attempted += 1
             bing_out = await _run_stage(
@@ -324,7 +340,7 @@ class ReverseImagePipeline:
     async def run(
         self,
         *,
-        image_bytes: Optional[bytes] = None,
+        image_bytes: bytes | None = None,
         image_url: str = "",
         image_hash: str = "",
     ) -> str:
@@ -349,7 +365,7 @@ class ReverseImagePipeline:
             logger.info("命中以图搜图缓存 (key=%s)", cache_key[:16])
             self._set_cached(url_key, cached, max_age=_URL_CACHE_MAX_SECONDS)
             return cached.text
-        image_bytes = await asyncio.to_thread(prepare_upload, image_bytes)
+        image_bytes = await run_worker(prepare_upload, image_bytes, workers=self._workers)
         output = await self.search_raw(image_bytes=image_bytes, image_url=cleaned_url)
         if not output.has_useful_data:
             if output.error:
@@ -372,4 +388,4 @@ class ReverseImagePipeline:
 
     async def aclose(self) -> None:
         """清理底层浏览器资源。"""
-        await self.google_lens.aclose()
+        await asyncio.gather(self.google_lens.aclose(), self.yandex.aclose(), self.bing.aclose())

@@ -1,17 +1,14 @@
-"""Bing Visual Search 纯 HTTP 反向以图搜图引擎。
-
-通过 ``https://www.bing.com/images/search?view=detailv2&iss=sbi&q=imgurl:...``
-获取图片关联页面（免 Cookie、免浏览器）。支持直接传入公网图片 URL，或由上层
-流水线复用 Yandex 上传阶段返回的临时图片 URL。
-"""
+"""Bing Visual Search，通过本服务的图片上传或公网链接独立检索。"""
 
 from __future__ import annotations
 
-import asyncio
-import logging
+import base64
+from urllib.parse import parse_qs, urlsplit
 
-from curl_cffi import requests as curl_requests
+import aiohttp
 
+from ...core.urls import normalize_url
+from ...core.workers import run_worker
 from .base import (
     ReverseImageMatch,
     ReverseImageOutput,
@@ -21,32 +18,16 @@ from .base import (
     json_attributes,
     normalize_match_url,
 )
+from .http_base import ChallengeError, HttpReverseImageEngine, ProviderError
 
-logger = logging.getLogger(__name__)
+_BING_UPLOAD = "https://www.bing.com/images/detail/search"
+_BING_SEARCH = "https://www.bing.com/images/search"
 
-_BING_SBI_URL = "https://www.bing.com/images/search"
 
-
-class BingVisualEngine:
-    """Bing Visual Search 纯 HTTP 以图搜图引擎。"""
-
-    def __init__(
-        self,
-        *,
-        enabled: bool = True,
-        proxy: str | None = None,
-        timeout: int = 20,
-        language: str = "zh-CN",
-    ) -> None:
-        self.enabled = enabled
-        self.proxy = (proxy or "").strip() or None
-        self.timeout = max(int(timeout or 20), 5)
-        self.language = (language or "zh-CN").strip()
-
-    def _proxies(self) -> dict[str, str] | None:
-        if not self.proxy:
-            return None
-        return {"http": self.proxy, "https": self.proxy}
+class BingVisualEngine(HttpReverseImageEngine):
+    engine = "bing"
+    label = "Bing"
+    referer = "https://www.bing.com/visualsearch"
 
     @staticmethod
     def parse_sbi_html(html_text: str, max_results: int = 8) -> list[ReverseImageMatch]:
@@ -74,43 +55,46 @@ class BingVisualEngine:
                 break
         return deduplicate_matches(matches, max_results)
 
-    def _search_sync(self, *, image_url: str, max_results: int = 8) -> ReverseImageOutput:
-        cleaned_url = (image_url or "").strip()
-        if not cleaned_url.startswith(("http://", "https://")):
-            return ReverseImageOutput(engine="bing", error="Bing 视觉搜索需要可访问的图片 URL")
+    @staticmethod
+    def _result_url(location: str) -> str:
+        result = normalize_url(location, _BING_UPLOAD)
+        parsed = urlsplit(result)
+        token = parse_qs(parsed.query).get("insightsToken")
+        if (
+            parsed.scheme != "https"
+            or parsed.netloc != "www.bing.com"
+            or parsed.path != "/images/search"
+            or not token
+        ):
+            raise ProviderError("未获得对应图片的搜索结果页")
+        return result
 
-        resp = curl_requests.get(
-            _BING_SBI_URL,
-            params={
-                "view": "detailv2",
-                "iss": "sbi",
-                "form": "SBIVSP",
-                "q": f"imgurl:{cleaned_url}",
-            },
-            impersonate="chrome",
-            proxies=self._proxies(),
-            headers={
-                "Accept-Language": f"{self.language},zh;q=0.9,en;q=0.8",
-                "Referer": "https://www.bing.com/visualsearch",
-            },
-            timeout=self.timeout,
-        )
-        if resp.status_code != 200:
-            return ReverseImageOutput(engine="bing", error=f"Bing 视觉搜索失败 (HTTP {resp.status_code})")
+    @classmethod
+    def _parse_results(cls, body: bytes, max_results: int) -> ReverseImageOutput:
+        html = body.decode("utf-8", errors="replace")
+        head = html[:16000].lower()
+        if any(term in head for term in ("captcha-form", "challenge-form", "login.live.com/login")):
+            raise ChallengeError("需要登录或完成验证")
+        return ReverseImageOutput(engine=cls.engine, matches=cls.parse_sbi_html(html, max_results))
 
-        matches = self.parse_sbi_html(resp.text, max_results=max_results)
-        return ReverseImageOutput(engine="bing", matches=matches)
-
-    async def search(self, *, image_url: str, max_results: int = 8) -> ReverseImageOutput:
-        """异步执行 Bing 反向以图搜图。"""
-        if not self.enabled:
-            return ReverseImageOutput(engine="bing", error="Bing 识图未启用")
-        try:
-            return await asyncio.to_thread(
-                self._search_sync,
-                image_url=image_url,
-                max_results=max_results,
+    async def _search(
+        self, session: aiohttp.ClientSession, image_bytes: bytes | None, image_url: str, max_results: int
+    ) -> ReverseImageOutput:
+        if image_bytes:
+            form = aiohttp.FormData()
+            form.add_field("imageBin", base64.b64encode(image_bytes).decode("ascii"), content_type="text/plain")
+            form.add_field("imageSize", str(len(image_bytes)))
+            upload = await self.request(
+                session, _BING_UPLOAD, form=form,
+                params={"iss": "sbiupload", "form": "SBIVSP", "sbisrc": "ImgPaste", "view": "detailv2"},
             )
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Bing 反向以图搜图异常: %s", exc)
-            return ReverseImageOutput(engine="bing", error=str(exc))
+            response = await self.request(session, self._result_url(upload.redirect)) if upload.redirect else upload
+        else:
+            response = await self.request(
+                session, _BING_SEARCH,
+                params={"view": "detailv2", "iss": "sbi", "form": "SBIVSP", "q": f"imgurl:{image_url}"},
+            )
+        # 有些地区会跳回通用图片首页，其推荐图与本次检索无关。
+        if response.redirect:
+            raise ProviderError("未获得对应图片的搜索结果页")
+        return await run_worker(self._parse_results, response.body, max_results, workers=self._workers)
