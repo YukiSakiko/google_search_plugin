@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import time
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any
@@ -88,6 +89,7 @@ class JsonApiEngine(ApiKeyMixin):
         payload: dict[str, Any] | None = None,
         params: dict[str, Any] | None = None,
         headers: dict[str, str] | None = None,
+        batch_session: aiohttp.ClientSession | None = None,
     ) -> Any:
         keys = self._available_keys()
         if not keys:
@@ -98,9 +100,12 @@ class JsonApiEngine(ApiKeyMixin):
 
         # 整轮密钥共用一个截止时间，单次请求仅单独约束建连耗时。
         timeout = aiohttp.ClientTimeout(total=None, sock_connect=min(self.TIMEOUT, 5))
+        scope = (
+            nullcontext(batch_session) if batch_session is not None else session_scope(self.config.get("_transport"))
+        )
         try:
             async with asyncio.timeout(self.TIMEOUT):
-                async with session_scope(self.config.get("_transport")) as session:
+                async with scope as session:
                     for key in keys:
                         # 另一并发请求可能刚刚标记了下一把密钥。
                         if self._key_cooldowns.get(key, 0) > time.monotonic():
