@@ -72,6 +72,21 @@ class ImageSearchTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await pipeline.find_unique_image_media("cat"))[2], "https://example.org/b")
             self.assertEqual(pipeline.last_engine, "duckduckgo")
 
+    async def test_small_web_result_count_still_leaves_alternative_images(self):
+        bing = engine("bad1", "bad2", "bad3", "usable")
+        pipeline = self.build(bing=bing)
+        pipeline._backend.max_results = 1
+
+        async def get(url, **kwargs):
+            if "bad" in url:
+                raise OSError("gone")
+            return IMAGE
+
+        with patch.object(media.random, "shuffle"), patch.object(media, "fetch_public_resource", side_effect=get):
+            result = await pipeline.find_unique_image_media("test")
+        self.assertEqual(result[2], "https://example.org/usable")
+        bing.search_images.assert_awaited_once_with("test", 8)
+
     async def test_no_empty_history_or_failed_candidates_survive(self):
         bing = engine("broken")
         pipeline = self.build(bing=bing)

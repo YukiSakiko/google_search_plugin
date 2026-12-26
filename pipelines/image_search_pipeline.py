@@ -30,6 +30,7 @@ ImageResult = tuple[ImageSearchStatus, str | None, str | None, str]
 _IMAGE_ENGINES = ("you_images", "bing", "sogou", "duckduckgo")
 _REPEAT_WINDOW = 30 * 60
 _SEARCH_BUDGET = 28
+_MAX_TRIALS_PER_ENGINE = 8
 
 
 class ImageSearchPipeline:
@@ -103,7 +104,7 @@ class ImageSearchPipeline:
                     continue
                 random.shuffle(candidates)
                 tried_download = True
-                selected = candidates[:8]
+                selected = candidates[:_MAX_TRIALS_PER_ENGINE]
                 attempted.update(selected)
                 result = await self._race(selected)
                 if result is None:
@@ -121,12 +122,14 @@ class ImageSearchPipeline:
         return ("no_unique" if had_results else "no_results"), None, None, ""
 
     async def _load_candidates(self, name: str, query: str) -> tuple[str, ...]:
+        # 网页条数很小时，仍留足候选，避免前几张原图失效就用尽搜索结果。
+        limit = max(_MAX_TRIALS_PER_ENGINE, self._backend.max_results)
         try:
             engine = self._chain.get_engine(name)
             if name == "you_images" and not engine.has_api_keys():
                 return ()
             async with asyncio.timeout(min(8, self._backend.timeout)):
-                rows = await engine.search_images(query, self._backend.max_results)
+                rows = await engine.search_images(query, limit)
         except Exception as exc:  # noqa: BLE001 - 隔离第三方引擎故障，异常可能含代理凭据。
             logger.warning("%s 图片搜索失败：%s", name, type(exc).__name__)
             return ()
@@ -135,7 +138,7 @@ class ImageSearchPipeline:
             url = row.get("image") if isinstance(row, dict) else None
             if isinstance(url, str) and len(url) <= 4096 and is_http_url(url):
                 urls[url] = None
-                if len(urls) >= self._backend.max_results:
+                if len(urls) >= limit:
                     break
         return tuple(urls)
 
