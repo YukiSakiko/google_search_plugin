@@ -6,6 +6,7 @@ _EXPORTS = {
     "BingVisualEngine": "bing_visual",
     "GoogleLensReverseEngine": "google_lens",
     "YandexVisualEngine": "yandex_visual",
+    "ReverseImageEngine": "base",
     "ReverseImageMatch": "base",
     "ReverseImageOutput": "base",
     "compute_image_hash": "base",

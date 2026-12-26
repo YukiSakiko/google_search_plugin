@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Protocol
 from urllib.parse import unquote_plus, urlsplit
 
 from lxml import etree
@@ -14,7 +14,7 @@ from ...core.image_media import compute_image_hash, detect_image_mime_and_ext, v
 from ...core.urls import is_http_url
 
 __all__ = [
-    "ReverseImageMatch", "ReverseImageOutput", "compute_image_hash", "deduplicate_matches",
+    "ReverseImageEngine", "ReverseImageMatch", "ReverseImageOutput", "compute_image_hash", "deduplicate_matches",
     "detect_image_mime_and_ext", "extract_domain", "is_bing_internal_url", "is_google_internal_url",
     "is_host_in", "is_yandex_internal_url", "json_attributes", "normalize_match_url", "parse_cookie_header",
     "verify_image_data",
@@ -86,13 +86,23 @@ class ReverseImageOutput:
     matches: list[ReverseImageMatch] = field(default_factory=list)
     ai_overview: str = ""
     tags: list[str] = field(default_factory=list)
-    uploaded_image_url: str = ""
     captcha_triggered: bool = False
     error: str = ""
 
     @property
     def has_useful_data(self) -> bool:
         return bool(self.matches or self.ai_overview.strip() or self.tags)
+
+
+class ReverseImageEngine(Protocol):
+    engine: str
+    enabled: bool
+
+    async def search(
+        self, *, image_bytes: bytes | None = None, image_url: str = "", max_results: int = 8
+    ) -> ReverseImageOutput: ...
+
+    async def aclose(self) -> None: ...
 
 
 def normalize_match_url(url: str) -> str:

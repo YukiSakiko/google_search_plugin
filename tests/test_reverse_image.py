@@ -15,17 +15,17 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[3]
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-from plugins.google_search_plugin.config import (  # noqa: E402
+from plugins.google_search_plugin.config import (
     GoogleSearchPluginConfig,
     ReverseImageSection,
     SearchBackendSection,
 )
-from plugins.google_search_plugin.pipelines.reverse_image_pipeline import (  # noqa: E402
+from plugins.google_search_plugin.pipelines.reverse_image_pipeline import (
     ReverseImagePipeline,
     format_reverse_image_output,
 )
-from plugins.google_search_plugin.plugin import GoogleSearchPlugin  # noqa: E402
-from plugins.google_search_plugin.search_engines.reverse_image.base import (  # noqa: E402
+from plugins.google_search_plugin.plugin import GoogleSearchPlugin
+from plugins.google_search_plugin.search_engines.reverse_image.base import (
     ReverseImageMatch,
     ReverseImageOutput,
     deduplicate_matches,
@@ -33,13 +33,13 @@ from plugins.google_search_plugin.search_engines.reverse_image.base import (  # 
     normalize_match_url,
     parse_cookie_header,
 )
-from plugins.google_search_plugin.search_engines.reverse_image.bing_visual import BingVisualEngine  # noqa: E402
-from plugins.google_search_plugin.search_engines.reverse_image.google_lens import (  # noqa: E402
+from plugins.google_search_plugin.search_engines.reverse_image.bing_visual import BingVisualEngine
+from plugins.google_search_plugin.search_engines.reverse_image.google_lens import (
     GoogleLensReverseEngine,
     _clean_ai_overview_text,
     _ensure_hl_param,
 )
-from plugins.google_search_plugin.search_engines.reverse_image.yandex_visual import YandexVisualEngine  # noqa: E402
+from plugins.google_search_plugin.search_engines.reverse_image.yandex_visual import YandexVisualEngine
 
 _PLUGIN_DIR = Path(__file__).resolve().parents[1]
 _FAKE_PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC")
@@ -77,7 +77,7 @@ class Issue56MigrationTests(unittest.IsolatedAsyncioTestCase):
         rev_comp = by_name["reverse_image_search"]
         self.assertEqual(rev_comp["type"], "TOOL")
         self.assertTrue(rev_comp["metadata"]["enabled"])
-        self.assertGreaterEqual(rev_comp["metadata"]["timeout_ms"], 120_000)
+        self.assertEqual(rev_comp["metadata"]["timeout_ms"], 60_000)
 
         states = plugin._configured_component_states()
         self.assertEqual(states["image_search"], ("tool", False))
@@ -231,7 +231,6 @@ class ReverseImagePipelineTests(unittest.IsolatedAsyncioTestCase):
                     )
                 ],
                 tags=["DeepSeek", "鲸鱼娘"],
-                uploaded_image_url="https://avatars.mds.yandex.net/get-images-cbir/1/orig",
             )
         )
         pipeline.bing.search = AsyncMock(
@@ -253,7 +252,8 @@ class ReverseImagePipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("肥鱼造反证据存档_bilibili", text1)
         self.assertIn("DeepSeek, 鲸鱼娘", text1)
         pipeline.bing.search.assert_awaited_once_with(
-            image_url="https://avatars.mds.yandex.net/get-images-cbir/1/orig",
+            image_bytes=_FAKE_PNG,
+            image_url="",
             max_results=8,
         )
 

@@ -181,6 +181,4 @@ class YandexVisualEngine(HttpReverseImageEngine):
         response = await self.request(session, _YANDEX_SEARCH_URL, params=params)
         if response.redirect:
             raise ProviderError("未获得对应的识图结果页")
-        output = await run_worker(self._parse_results, response.body, max_results, workers=self._workers)
-        output.uploaded_image_url = image_url
-        return output
+        return await run_worker(self._parse_results, response.body, max_results, workers=self._workers)

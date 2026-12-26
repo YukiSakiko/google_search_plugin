@@ -131,13 +131,12 @@ class ReverseInputsTests(unittest.IsolatedAsyncioTestCase):
             status, _, url, mime = await pipeline.find_unique_image_media("cat")
         self.assertEqual((status, url, mime), ("ok", urls[1], "image/png"))
 
-    async def test_unavailable_bing_and_empty_search_are_distinct(self):
+    async def test_bing_can_search_chat_images_without_yandex_and_distinguishes_empty_results(self):
         pipeline = self.pipeline()
         pipeline.bing.search = AsyncMock(return_value=ReverseImageOutput(engine="bing"))
         pipeline.download_image_url = AsyncMock(return_value=PNG)
-        with self.assertRaisesRegex(ValueError, "必应需要图片链接"):
-            await pipeline.run(image_bytes=PNG)
-        pipeline.bing.search.assert_not_awaited()
+        self.assertIn("没有找到", await pipeline.run(image_bytes=PNG))
+        pipeline.bing.search.assert_awaited_once_with(image_bytes=PNG, image_url="", max_results=8)
         self.assertIn("没有找到", await pipeline.run(image_url="https://example.org/photo"))
         pipeline.bing.search.return_value = ReverseImageOutput(engine="bing", error="服务暂不可用")
         with self.assertRaisesRegex(ValueError, "服务暂不可用"):

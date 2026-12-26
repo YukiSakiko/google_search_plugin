@@ -18,6 +18,7 @@ from collections.abc import Awaitable
 from contextvars import ContextVar
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
+from urllib.parse import urlsplit
 
 from ..core.cache import AsyncTTLCache
 from ..core.image_media import prepare_upload
@@ -25,7 +26,6 @@ from ..core.workers import run_worker
 from ..search_engines.reverse_image import (
     BingVisualEngine,
     GoogleLensReverseEngine,
-    ReverseImageMatch,
     ReverseImageOutput,
     YandexVisualEngine,
     compute_image_hash,
@@ -38,6 +38,7 @@ if TYPE_CHECKING:
     from ..config import ReverseImageSection, SearchBackendSection
     from ..core.http import HttpTransport
     from ..core.workers import WorkerPool
+    from ..search_engines.reverse_image.base import ReverseImageEngine
     from .content_fetcher import ContentFetcher
     from .public_fetch import PublicFetchPool
 
@@ -80,20 +81,17 @@ def _lens_links_only(output: ReverseImageOutput) -> bool:
 
 
 def _stage_limits(search_timeout: int, overview_wait_seconds: int = 6) -> tuple[int, int, int]:
-    timeout = max(search_timeout, 10)
-    # Lens: upload + navigation, up to 10s for first results, then the overview grace period.
-    return 2 * max(timeout, 25) + 10 + overview_wait_seconds + 15, 2 * timeout + 3, timeout + 3
+    timeout = max(1, search_timeout or 20)
+    return min(30, timeout + overview_wait_seconds), min(15, timeout), min(10, timeout)
 
 
 def reverse_rpc_budget(cfg: ReverseImageSection, backend: SearchBackendSection) -> int:
-    lens, yandex, bing = _stage_limits(backend.timeout, cfg.google_lens_overview_wait_seconds)
-    download = max(backend.content_timeout, 10)
-    stages = (
-        (lens if cfg.google_lens_enabled else 0)
-        + (yandex if cfg.yandex_enabled else 0)
-        + (bing if cfg.bing_enabled else 0)
-    )
-    return max(120, 15 + download + stages + (download if cfg.fetch_content else 0))
+    stages = _stage_limits(backend.timeout, cfg.google_lens_overview_wait_seconds)
+    enabled = (cfg.google_lens_enabled, cfg.yandex_enabled, cfg.bing_enabled)
+    download = min(backend.content_timeout, 8)
+    enrich = min(backend.content_timeout, 4) if cfg.fetch_content else 0
+    # 另留出解码、宿主解析消息和返回 RPC 的余量。
+    return min(60, 5 + download + enrich + sum(value for value, on in zip(stages, enabled, strict=True) if on))
 
 
 async def _run_stage(engine: str, seconds: int, call: Awaitable[ReverseImageOutput]) -> ReverseImageOutput:
@@ -103,6 +101,9 @@ async def _run_stage(engine: str, seconds: int, call: Awaitable[ReverseImageOutp
             return await call
     except TimeoutError:
         return ReverseImageOutput(engine=engine, error=f"{engine} 超过 {seconds} 秒仍未完成")
+    except Exception as exc:  # noqa: BLE001 - 个别引擎的异常不得中断降级或泄露请求参数。
+        logger.warning("识图引擎 %s 异常：%s", engine, type(exc).__name__)
+        return ReverseImageOutput(engine=engine, error="服务暂不可用")
     finally:
         logger.info("以图搜图阶段 engine=%s elapsed_ms=%.0f", engine, (time.monotonic() - started) * 1000)
 
@@ -187,7 +188,10 @@ class ReverseImagePipeline:
 
         hl = self._normalize_hl(google_language)
         proxy = (backend_cfg.proxy or "").strip() or None
-        timeout = max(int(backend_cfg.timeout or 20), 10)
+        lens_timeout, yandex_timeout, bing_timeout = _stage_limits(
+            backend_cfg.timeout, reverse_cfg.google_lens_overview_wait_seconds,
+        )
+        self._budget = reverse_rpc_budget(reverse_cfg, backend_cfg)
         default_profile = default_profile_path(_DEFAULT_PROFILE_DIR.parent, data_dir)
         profile_dir = _resolve_profile_dir(
             reverse_cfg.google_lens_profile_dir,
@@ -198,7 +202,7 @@ class ReverseImagePipeline:
         self.google_lens = GoogleLensReverseEngine(
             enabled=bool(reverse_cfg.google_lens_enabled),
             proxy=proxy,
-            timeout=max(timeout, 25),
+            timeout=lens_timeout,
             language=hl,
             cookies=reverse_cfg.google_lens_cookies,
             profile_dir=profile_dir,
@@ -210,7 +214,7 @@ class ReverseImagePipeline:
         self.yandex = YandexVisualEngine(
             enabled=bool(reverse_cfg.yandex_enabled),
             proxy=proxy,
-            timeout=timeout,
+            timeout=yandex_timeout,
             language=hl,
             user_agent=backend_cfg.user_agents[0] if backend_cfg.user_agents else "",
             transport=transport,
@@ -219,7 +223,7 @@ class ReverseImagePipeline:
         self.bing = BingVisualEngine(
             enabled=bool(reverse_cfg.bing_enabled),
             proxy=proxy,
-            timeout=timeout,
+            timeout=bing_timeout,
             language=hl,
             user_agent=backend_cfg.user_agents[0] if backend_cfg.user_agents else "",
             transport=transport,
@@ -265,7 +269,7 @@ class ReverseImagePipeline:
 
     async def download_image_url(self, image_url: str) -> bytes:
         response = await fetch_public_resource(
-            image_url, proxy=self._backend.proxy, timeout=max(int(self._backend.content_timeout or 10), 10),
+            image_url, proxy=self._backend.proxy, timeout=min(self._backend.content_timeout, 8),
             max_bytes=MAX_IMAGE_BYTES, image_only=True, pool=self._fetch_pool,
         )
         return response.body
@@ -275,9 +279,13 @@ class ReverseImagePipeline:
         if not self._cfg.fetch_content or self._fetcher is None or not output.matches:
             return
         top_matches = output.matches[:2]
-        excerpts = await asyncio.gather(
-            *(self._fetcher.fetch_public_excerpt(m.url) for m in top_matches), return_exceptions=True
-        )
+        try:
+            async with asyncio.timeout(min(self._backend.content_timeout, 4)):
+                excerpts = await asyncio.gather(
+                    *(self._fetcher.fetch_public_excerpt(m.url) for m in top_matches), return_exceptions=True
+                )
+        except TimeoutError:
+            return
         for match, excerpt in zip(top_matches, excerpts, strict=True):
             if isinstance(excerpt, str) and excerpt:
                 match.content = excerpt
@@ -288,87 +296,54 @@ class ReverseImagePipeline:
         image_bytes: bytes | None = None,
         image_url: str = "",
     ) -> ReverseImageOutput:
-        """按 Google Lens → Yandex → Bing 顺序执行以图搜图并返回原始结构。"""
-        max_results = max(int(self._cfg.max_results or 8), 1)
-        errors: list[str] = []
-        lens_limit, yandex_limit, bing_limit = _stage_limits(
-            self._backend.timeout, self._cfg.google_lens_overview_wait_seconds
-        )
-        attempted = 0
-
-        # 1. Google Lens（优先）
-        if self.google_lens.enabled and image_bytes:
-            attempted += 1
-            lens_out = await _run_stage(
-                "google_lens", lens_limit, self.google_lens.search(image_bytes=image_bytes, max_results=max_results)
-            )
-            if lens_out.has_useful_data:
-                self._last_engine.set("google_lens")
-                return lens_out
-            if lens_out.error:
-                errors.append(f"Google Lens: {lens_out.error}")
-            logger.info("Google Lens 未返回有效结果（captcha=%s），准备降级至纯 HTTP 引擎", lens_out.captcha_triggered)
-
-        # 2. Yandex（纯 HTTP，免 Cookie；同时可产出临时公网图 URL 供 Bing 复用）
-        yandex_out: ReverseImageOutput | None = None
-        shared_image_url = (image_url or "").strip()
-        if self.yandex.enabled and (image_bytes or shared_image_url):
-            attempted += 1
-            yandex_out = await _run_stage(
-                "yandex", yandex_limit,
-                self.yandex.search(image_bytes=image_bytes, image_url=shared_image_url, max_results=max_results),
-            )
-            if yandex_out.uploaded_image_url and not shared_image_url:
-                shared_image_url = yandex_out.uploaded_image_url
-            if yandex_out.has_useful_data and len(yandex_out.matches) >= 3:
-                self._last_engine.set("yandex")
-                return yandex_out
-            if yandex_out.error:
-                errors.append(f"Yandex: {yandex_out.error}")
-
-        # 3. Bing Visual Search（纯 HTTP 兜底或补充，当 Yandex 结果不足 3 条时触发）
-        bing_out: ReverseImageOutput | None = None
-        if self.bing.enabled and shared_image_url:
-            attempted += 1
-            bing_out = await _run_stage(
-                "bing", bing_limit, self.bing.search(image_url=shared_image_url, max_results=max_results)
-            )
-            if bing_out.error:
-                errors.append(f"Bing: {bing_out.error}")
-
-        # 合并 Yandex + Bing（保留 Yandex 高精度匹配在前，Bing 结果补充在后）
-        combined_matches: list[ReverseImageMatch] = []
-        tags: list[str] = []
-        engines_used: list[str] = []
-        if yandex_out and yandex_out.has_useful_data:
-            combined_matches.extend(yandex_out.matches)
-            tags.extend(yandex_out.tags)
-            engines_used.append("yandex")
-        if bing_out and bing_out.has_useful_data:
-            combined_matches.extend(bing_out.matches)
-            engines_used.append("bing")
-
-        if combined_matches or tags:
-            merged_engine = "+".join(engines_used)
-            self._last_engine.set(merged_engine)
-            return ReverseImageOutput(
-                engine=merged_engine,
-                matches=deduplicate_matches(combined_matches, max_results),
-                tags=tags,
-                uploaded_image_url=shared_image_url,
-            )
-
+        """仅在上游结果不足时把图片交给下一个已启用的识图服务。"""
+        limits = _stage_limits(self._backend.timeout, self._cfg.google_lens_overview_wait_seconds)
+        engines: tuple[ReverseImageEngine, ...] = (self.google_lens, self.yandex, self.bing)
+        stages = [
+            (engine, cap) for engine, cap in zip(engines, limits, strict=True)
+            if engine.enabled and (image_bytes or (image_url and engine is not self.google_lens))
+        ]
         self._last_engine.set("")
-        if attempted == 0:
-            message = "没有可用于该图片的识图引擎。"
-            if self.bing.enabled and not shared_image_url:
-                message += "必应需要图片链接，聊天图片需先启用 Yandex 上传。"
-            return ReverseImageOutput(engine="", error=message)
-        return ReverseImageOutput(engine="", error="；".join(errors) if len(errors) == attempted else "")
+        if not stages:
+            return ReverseImageOutput(engine="", error="没有可用于该图片的识图引擎。")
+        max_results = self._cfg.max_results
+        errors: list[str] = []
+        useful: list[ReverseImageOutput] = []
+        # 不向服务商转发带签名或临时凭据的地址，改为上传本地校验后的图片。
+        url = urlsplit(image_url)
+        public_url = image_url if not url.query and not url.fragment else ""
+        deadline = time.monotonic() + 60 - 5 - min(self._backend.content_timeout, 8)
+        if self._cfg.fetch_content:
+            deadline -= min(self._backend.content_timeout, 4)
+        for index, (engine, cap) in enumerate(stages):
+            reserve = sum(min(5, later_cap) for _, later_cap in stages[index + 1:])
+            available = max(0, int(deadline - time.monotonic()) - reserve)
+            source = "" if engine is self.google_lens else public_url
+            output = await _run_stage(
+                engine.engine, min(cap, available),
+                engine.search(image_bytes=None if source else image_bytes, image_url=source, max_results=max_results),
+            )
+            if output.has_useful_data:
+                useful.append(output)
+                if engine is self.google_lens or len(output.matches) >= min(3, max_results):
+                    break
+            elif output.error:
+                errors.append(f"{_ENGINE_LABELS[engine.engine]}: {output.error}")
+
+        if not useful:
+            return ReverseImageOutput(engine="", error="；".join(errors) if len(errors) == len(stages) else "")
+        self._last_engine.set("+".join(item.engine for item in useful))
+        if len(useful) == 1:
+            return useful[0]
+        return ReverseImageOutput(
+            engine=self.last_engine,
+            matches=deduplicate_matches([match for item in useful for match in item.matches], max_results),
+            tags=list(dict.fromkeys(tag for item in useful for tag in item.tags))[:8],
+        )
 
     def _check_enabled(self) -> None:
         self._last_engine.set("")
-        if not any(engine.enabled for engine in (self.google_lens, self.yandex, self.bing)):
+        if not self._cfg.enabled or not any(engine.enabled for engine in (self.google_lens, self.yandex, self.bing)):
             raise ValueError("没有启用的识图引擎。")
 
     async def _search_cached(
@@ -401,17 +376,26 @@ class ReverseImagePipeline:
 
         return await self._image_cache.get_or_create(key, load, ttl=lambda entry: entry.ttl)
 
+    async def _bounded_result(self, request: Awaitable[_CacheEntry]) -> str:
+        try:
+            async with asyncio.timeout(self._budget - 2):
+                return self._result(await request)
+        except TimeoutError:
+            raise ValueError("以图搜图超时，请稍后重试。") from None
+
     async def run_from_base64(self, raw_b64: str, image_hash: str = "") -> str:
         """有宿主标识时合并解码、校验和远程搜索。"""
         self._check_enabled()
         if image_hash.strip():
             request = self._search_cached(_host_key(image_hash), raw_b64)
             del raw_b64
-            return self._result(await request)
+            return await self._bounded_result(request)
         async with self._slots:
             raw = await run_worker(_decode_image, raw_b64, workers=self._workers)
         del raw_b64
-        return await self.run(image_bytes=raw)
+        request = self.run(image_bytes=raw)
+        del raw
+        return await request
 
     async def _search_url(self, url: str) -> _CacheEntry:
         alias = compute_image_hash(url.encode())
@@ -443,7 +427,7 @@ class ReverseImagePipeline:
         if image_bytes is not None and cleaned_url:
             raise ValueError("聊天图片和图片链接只能选一个")
         if cleaned_url:
-            return self._result(await self._search_url(cleaned_url))
+            return await self._bounded_result(self._search_url(cleaned_url))
         if not image_bytes or len(image_bytes) > MAX_IMAGE_BYTES:
             raise ValueError("图片为空或超过 15 MiB")
         if image_hash.strip():
@@ -452,7 +436,7 @@ class ReverseImagePipeline:
             key = "image:" + await run_worker(compute_image_hash, image_bytes, workers=self._workers)
         request = self._search_cached(key, image_bytes)
         del image_bytes
-        return self._result(await request)
+        return await self._bounded_result(request)
 
     async def aclose(self) -> None:
         await self._url_flights.aclose()

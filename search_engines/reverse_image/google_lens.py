@@ -20,7 +20,7 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Literal, Optional
+from typing import Any, Literal
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
 from .base import (
@@ -34,7 +34,6 @@ from .base import (
     normalize_match_url,
     parse_cookie_header,
 )
-
 from .browser_runtime import (
     BrowserSession,
     acquire,
@@ -47,7 +46,6 @@ from .browser_runtime import (
     remember_login,
     remove_owned_profile,
 )
-
 from .google_lens_auth import headed_launch_error, wait_for_login
 
 logger = logging.getLogger(__name__)
@@ -157,8 +155,8 @@ def _ensure_hl_param(url: str, hl: str) -> str:
         qs = parse_qs(parsed.query, keep_blank_values=True)
         qs["hl"] = [hl]
         return urlunparse(parsed._replace(query=urlencode(qs, doseq=True)))
-    except Exception:
-        return url
+    except ValueError:
+        return ""
 
 
 _AIO_BADGE_COUNT_RE = re.compile(r"^\+\d+$")
@@ -180,11 +178,13 @@ def _clean_ai_overview_text(raw_text: str) -> str:
 class GoogleLensReverseEngine:
     """Google Lens 混合引擎（纯 HTTP 上传换 vsrid + Playwright 解析）。"""
 
+    engine = "google_lens"
+
     def __init__(
         self,
         *,
         enabled: bool = True,
-        proxy: Optional[str] = None,
+        proxy: str | None = None,
         timeout: int = 25,
         language: str = "zh-CN",
         cookies: str = "",
@@ -227,9 +227,9 @@ class GoogleLensReverseEngine:
         # WebUI 交互式登录状态机
         self._login_state: LoginState = "idle"
         self._login_message: str = ""
-        self._login_task: Optional[asyncio.Task[None]] = None
-        self._login_started_event: Optional[asyncio.Event] = None
-        self._login_done_event: Optional[asyncio.Event] = None
+        self._login_task: asyncio.Task[None] | None = None
+        self._login_started_event: asyncio.Event | None = None
+        self._login_done_event: asyncio.Event | None = None
 
     async def _upload_for_vsrid_url(self, context: Any, image_bytes: bytes) -> tuple[str, str]:
         """阶段 1: 通过同一 Playwright 上下文携登录态 Cookie 上传图片，返回 (location_url, error)。"""
@@ -554,7 +554,7 @@ class GoogleLensReverseEngine:
             self._login_state = "idle"
             self._login_message = "登录会话已取消。"
             raise
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - 浏览器驱动错误不能原样返回给登录组件。
             logger.warning("Google Lens 登录失败：%s", type(exc).__name__)
             self._login_state = "error"
             self._login_message = headed_launch_error(exc)
@@ -608,7 +608,7 @@ class GoogleLensReverseEngine:
         # 在刚创建未获得调度时就被取消的任务不会进入 finally。
         self._login_task = self._login_done_event = self._login_started_event = None
 
-    def _unavailable(self) -> Optional[ReverseImageOutput]:
+    def _unavailable(self) -> ReverseImageOutput | None:
         if self._closed or not self.enabled:
             return ReverseImageOutput(engine="google_lens", error="Google Lens 已关闭")
         if self.is_login_active():
@@ -627,7 +627,8 @@ class GoogleLensReverseEngine:
     async def search(
         self,
         *,
-        image_bytes: Optional[bytes] = None,
+        image_bytes: bytes | None = None,
+        image_url: str = "",
         max_results: int = 8,
     ) -> ReverseImageOutput:
         """执行 Google Lens 反向以图搜图。"""

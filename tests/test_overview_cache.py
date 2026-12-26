@@ -27,10 +27,12 @@ class LensOverviewCacheTests(unittest.IsolatedAsyncioTestCase):
         pipe.google_lens.search = AsyncMock(return_value=ReverseImageOutput(engine="google_lens", matches=[MATCH]))
         with patch.object(reverse, "_run_stage", wraps=reverse._run_stage) as stage:
             await pipe.search_raw(image_bytes=PNG)
-        self.assertEqual(stage.await_args.args[1], reverse._stage_limits(40, 0)[0] + 30)
+        self.assertEqual(stage.await_args.args[1], 30)
+        self.assertGreater(reverse._stage_limits(10, 10)[0], reverse._stage_limits(10, 0)[0])
         budget = reverse.reverse_rpc_budget(cfg, backend)
         cfg.google_lens_overview_wait_seconds = 0
-        self.assertEqual(budget, reverse.reverse_rpc_budget(cfg, backend) + 30)
+        self.assertEqual(budget, 60)
+        self.assertLessEqual(reverse.reverse_rpc_budget(cfg, backend), budget)
 
     async def test_links_only_url_alias_cannot_extend_the_next_attempt(self):
         pipe = self.make_pipeline()
