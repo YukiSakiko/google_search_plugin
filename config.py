@@ -123,7 +123,7 @@ class SearchBackendSection(PluginConfigBase):
     timeout: int = Field(default=20, ge=1, le=120, description="搜索超时时间(秒)")
     proxy: str = Field(
         default="",
-        description="HTTP/HTTPS 代理地址,例如 'http://127.0.0.1:7890'。留空表示不走代理。",
+        description="HTTP/HTTPS 代理地址，例如 http://127.0.0.1:7890。留空表示插件不指定代理。",
     )
     fetch_content: bool = Field(default=True, description="是否抓取网页内容")
     content_timeout: int = Field(default=10, ge=1, le=60, description="内容抓取超时(秒)")
@@ -536,7 +536,7 @@ class ReverseImageSection(PluginConfigBase):
     )
     bing_enabled: bool = Field(
         default=True,
-        description="是否启用 Bing 纯 HTTP 视觉搜索（免 Cookie、免浏览器）",
+        description="使用必应识图查找相似图片和来源。需要本机浏览器，使用独立的临时会话。",
     )
     max_results: int = Field(
         default=8,

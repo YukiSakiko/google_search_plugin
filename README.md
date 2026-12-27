@@ -6,7 +6,7 @@
 
 ## 安装依赖
 
-在**麦麦的 Python 运行环境**中，进入本插件目录后执行：
+在**麦麦的 Python 运行环境**中进入插件目录，安装或更新依赖。
 
 ```bash
 uv pip install -r requirements.txt -i https://mirrors.aliyun.com/pypi/simple
@@ -15,18 +15,21 @@ uv pip install -r requirements.txt -i https://mirrors.aliyun.com/pypi/simple
 未使用 uv 时，将命令中的 `uv pip` 改为 `pip` 即可。
 一键包用户可在启动菜单的“交互式安装 pip 模块”中安装本插件的 `requirements.txt`。
 
+Google Lens 和必应识图需要 Chrome、Edge 或 Chromium。没有可用的浏览器时，可在同一环境运行 `python -m playwright install chromium`，也可只开启 Yandex 识图。升级后重载插件一次，后续调整搜索顺序、超时和工具开关可直接保存生效。
+
 ## 快速上手
 
-启动麦麦后，在 WebUI 中打开本插件配置。**默认使用 Bing，无需 API 密钥**；直接在对话中提出需要联网的问题即可。
+启动麦麦后，在 WebUI 中打开本插件配置。**默认先用 Bing，无需 API 密钥**。AnySearch 也默认开启，按顺序轮到它时会向该服务发送搜索词，未填密钥时使用匿名公共额度。可在“搜索引擎”页关闭。
 
-想更换搜索引擎时：
+按以下步骤切换搜索引擎。
 
 1. 在“搜索引擎”页启用需要的引擎。
 2. 需要密钥的引擎每项填一把，多把密钥会随机轮换。AnySearch 和 Keenable 可留空。
 3. 在“常用设置 → 搜索引擎顺序”逐行选择引擎，拖动左侧手柄调整上下顺序；越靠上越优先，失败或无结果时尝试下一行。需要代理时，按需填写代理地址。
 
-列表中的引擎仍需启用；未列出的不会尝试，清空列表则停止网页搜索。旧配置会自动保留原来的首选和后备顺序。
-总结直接复用麦麦的模型任务，通常无需额外配置模型接口。
+列表只会尝试已启用的引擎，清空列表则停止关键词搜索。旧配置会保留首选引擎和后备顺序。网页搜索会合并同一时刻的重复请求，成功结果最多缓存 3 分钟。多把密钥共用单个引擎的超时，整条引擎链最多等待 45 秒。
+
+AnySearch、Exa、Webz.io 和 Keenable 的结果直接交给麦麦。AnySearch 和 Exa 受单页正文上限控制，设为 0 可保留完整片段。其他需要总结的网页复用麦麦的模型任务。网页和图片仅支持公网 HTTP/HTTPS 链接，代理环境也会检查目标地址。
 
 密钥申请：[Tavily](https://app.tavily.com)、[Webz.io](https://webz.io)、[You](https://you.com/platform)、[AnySearch](https://anysearch.com)、[Exa](https://exa.ai)、[Keenable](https://app.keenable.ai)。
 
@@ -60,17 +63,17 @@ Keenable 默认关闭。启用后直接返回完整片段，条数可在「常�
 
 ### 以图搜图
 
-发一张图片并问麦麦“这张图出自哪里？”，也可以提供一个公网图片链接。识图会把图片或链接交给启用的搜索服务，不适合发送私人图片。聊天图片优先用 Google Lens；它不可用时会尝试 Yandex。必应需要图片链接，只有聊天图片时依赖 Yandex 提供上传后的地址。如需通过代理下载图片，请在插件设置中填写代理地址。
+发一张图片并问麦麦“这张图出自哪里？”，也可以提供一个公网图片链接。识图会把图片或链接交给启用的搜索服务，请勿发送私人图片。默认依次使用 Google Lens、Yandex 和必应，已有足够结果时就会停止。必应使用独立临时浏览器，直接上传校验后的图片。没有返回来源网页时，推测的检索词只作为线索。
 
-Google Lens 页面上如果有 AI 概览，插件会优先返回它，不必等关联网页出现。如果网页先出现，默认最多再等 6 秒；仍未读到概览时，会明确说明并返回链接，不会用麦麦生成的摘要代替。这样的纯链接结果最多缓存 15 秒，之后再搜会重新查询。等待时间可在「高级设置 → 以图搜图引擎参数」中调整，设为 0 表示不额外等待。
+Google Lens 优先返回 AI 概览。如果网页先出现，默认再等 6 秒，未读到概览时会说明并返回链接。等待时间可在“高级设置 → 以图搜图引擎参数”中调整，设为 0 表示不额外等待。只有链接或检索词的结果首次最多缓存 15 秒，反复缺少完整结果时逐步延长到 10 分钟。
 
-Google Lens 首次使用时需要启动浏览器。要区分启动慢、搜索慢还是重复图片直接命中缓存，可以先看麦麦的工具调用耗时，再对照插件日志中的浏览器启动、上传、导航、结果提取和各引擎耗时。也可以在麦麦项目根目录运行以下命令；它使用公开的 Python 标志和独立的临时浏览器目录，不读取账号登录资料：
+Google Lens 首次使用时需要启动浏览器，连续空闲 5 分钟后会关闭。已有登录目录会继续使用，新资料保存在麦麦分配的插件数据目录。可在麦麦项目根目录用公开的 Python 标志测试，不读取账号登录资料。
 
 ```bash
 uv run --no-sync python plugins/google_search_plugin/tools/probe_reverse_image.py --config plugins/google_search_plugin/config.toml
 ```
 
-输出依次为首次调用、清除搜索结果缓存后的重复搜索、保留缓存的重复调用。判断热搜耗时时要看实际返回结果的引擎；如果 Google 已进入冷却，后续测到的是备用引擎。
+输出包括各阶段耗时、来源数量和缓存命中情况。加上 `--engine bing --warm-runs 0` 可单测必应识图与缓存。
 
 ### 缩写翻译
 
@@ -80,6 +83,12 @@ uv run --no-sync python plugins/google_search_plugin/tools/probe_reverse_image.p
 ## 查看运行状态
 
 在群聊或私聊发送 `/google_search_status`，可查看当前搜索顺序、启用引擎、模型任务和功能开关，排查配置是否生效。
+
+## 开发验证
+
+在插件目录运行 `uv pip install -r requirements-dev.txt` 和 `python -m pytest -q`。单独检出时会跳过依赖宿主的测试，在麦麦仓库内还会启动隔离的 Runner 验证注册和热更新。测试不读取用户密钥。
+
+真实联网可运行 `python tools/probe_search_apis.py --provider exa --config config.toml --num-results 2 --check-cache`。支持 `exa`、`anysearch`、`webz`、`keenable`，会使用对应服务额度。
 
 ## 鸣谢
 

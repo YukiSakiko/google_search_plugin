@@ -34,7 +34,7 @@ class LensWidgets:
         if not lens_enabled:
             return {
                 "google_lens_status": ConfigWidgetState(
-                    text="未启用（请先开启「以图搜图」与「启用 Google Lens」，当前仅使用纯 HTTP 引擎或已停用）",
+                    text="Google Lens 未启用。请先开启「以图搜图」和「启用 Google Lens」。",
                     tone="neutral",
                 ),
                 "google_lens_login_start": ConfigWidgetState(disabled=True),
