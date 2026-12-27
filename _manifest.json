@@ -40,6 +40,11 @@
     },
     {
       "type": "python_package",
+      "name": "pybase64",
+      "version_spec": ">=1.5.4"
+    },
+    {
+      "type": "python_package",
       "name": "lxml",
       "version_spec": ">=5.4.0"
     },

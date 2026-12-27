@@ -1,6 +1,7 @@
 aiohttp>=3.10.0
 yarl>=1.9.0
 Pillow>=11.3.0
+pybase64>=1.5.4
 lxml>=5.4.0
 trafilatura>=2.0.0
 curl_cffi>=0.13.0
