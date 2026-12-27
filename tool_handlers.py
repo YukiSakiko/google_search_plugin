@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import asyncio
-import logging
-import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
+import asyncio
+import logging
+import re
 
 from maibot_sdk import Tool
 from maibot_sdk.types import ToolParameterInfo, ToolParamType
@@ -21,7 +21,7 @@ if TYPE_CHECKING:
     from .core.runtime import PluginRuntime
 
 logger = logging.getLogger(__name__)
-_URL_PREFIX = re.compile(r"^(?:[a-z][a-z0-9+.-]*://|data:|file:|https?:|javascript:)", re.I)
+_URL_PREFIX = re.compile(r"^(?:[a-z][a-z0-9+.-]*://|data:|file:|https?:|javascript:)", re.IGNORECASE)
 _SEARCH_LIMIT = 45
 _WEB_OVERHEAD = 15
 _TRANSLATION_OVERHEAD = 5
@@ -133,7 +133,7 @@ class SearchTools:
                         question, tavily_topic_override=topic if topic in {"general", "news"} else None
                     )
             return _ok(tool, content) if content else _error(tool, "未能读取该网页，请检查地址或稍后重试。")
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - 工具返回值会进入聊天，第三方异常一律脱敏。
             return _failed(tool, exc, "搜索服务暂时不可用，请稍后再试。")
 
     @Tool(
@@ -177,7 +177,7 @@ class SearchTools:
                 if not runtime.config.translation.enabled:
                     return _error(tool, "翻译功能已禁用")
                 result = await runtime.translator.translate(term)
-        except Exception as exc:
+        except (OSError, ValueError, RuntimeError, ImportError) as exc:
             return _failed(tool, exc, "缩写翻译服务暂时不可用，请稍后再试。")
 
         translations = result.translations[: min(max_results, 20)]
@@ -219,7 +219,7 @@ class SearchTools:
                 if not runtime.config.actions.image_search_enabled:
                     return _error(tool, "图片搜索功能未启用")
                 status, b64, url, mime = await runtime.images.find_unique_image_media(query)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - 图片解码器异常可能包含临时文件或来源地址。
             return _failed(tool, exc, "图片搜索暂时不可用，请稍后再试。")
         if status == "ok" and b64 and mime:
             ext = mime.split("/", 1)[-1].replace("jpeg", "jpg") or "jpg"
@@ -326,5 +326,5 @@ class SearchTools:
                 return _ok(tool, await request)
         except ValueError as exc:
             return _failed(tool, exc, "无法读取图片，请检查链接、图片格式和大小。")
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - 隔离宿主图片解析及第三方识图异常，避免返回原文。
             return _failed(tool, exc, "以图搜图暂时不可用，请稍后再试。")
