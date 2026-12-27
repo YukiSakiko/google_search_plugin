@@ -9,9 +9,42 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from plugins.google_search_plugin.pipelines.reverse_image_pipeline import _resolve_profile_dir
 from plugins.google_search_plugin.search_engines.reverse_image import browser_runtime, google_lens
 from plugins.google_search_plugin.search_engines.reverse_image.browser_runtime import BrowserSession
+from plugins.google_search_plugin.tools import google_lens_login
 
 
 class LensLoginTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cli_window_close_ends_input_wait_and_cleans_browser(self):
+        listeners = {}
+        signed_in = asyncio.Event()
+        keyboard_stopped = asyncio.Event()
+
+        async def cookies(url):
+            signed_in.set()
+            return [{"name": "SID"}]
+
+        async def keyboard(done):
+            try:
+                await signed_in.wait()
+                listeners["close"]()
+                await asyncio.Future()
+            finally:
+                keyboard_stopped.set()
+
+        page = SimpleNamespace(goto=AsyncMock(), on=listeners.__setitem__)
+        ctx = SimpleNamespace(on=listeners.__setitem__, pages=[page], cookies=cookies, close=AsyncMock())
+        session = BrowserSession(ctx, None, SimpleNamespace(stop=AsyncMock()), "chrome")
+        with (
+            patch.object(google_lens_login, "launch_session", return_value=session) as launch,
+            patch.object(google_lens_login, "_watch_enter", side_effect=keyboard),
+            patch("builtins.print"),
+        ):
+            logged_in = await asyncio.wait_for(google_lens_login._login(AsyncMock(), "isolated", "", "auto"), 1)
+        self.assertTrue(logged_in)
+        self.assertFalse(launch.await_args.kwargs["headless"])
+        self.assertTrue(keyboard_stopped.is_set())
+        ctx.close.assert_awaited_once()
+        session.driver.stop.assert_awaited_once()
+
     def test_existing_profile_is_reused_but_new_profile_lives_in_data_dir(self):
         with tempfile.TemporaryDirectory() as tmp:
             plugin = Path(tmp) / "plugin"

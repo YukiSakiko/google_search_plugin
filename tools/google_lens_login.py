@@ -14,10 +14,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
+from pathlib import Path
+from typing import Any
 import argparse
+import asyncio
 import sys
 import tomllib
-from pathlib import Path
 
 _PLUGIN_DIR = Path(__file__).resolve().parent.parent
 if __package__:
@@ -28,17 +31,15 @@ else:
 bootstrap_plugin()
 
 from plugins.google_search_plugin.search_engines.reverse_image.browser_runtime import (
-    LAUNCH_ARGS,
-    browser_proxy,
     candidate_channels,
     default_profile_path,
-    missing_browser,
+    launch_session,
     prepare_profile_dir,
     remember_login,
 )
 from plugins.google_search_plugin.search_engines.reverse_image.google_lens_auth import (
-    has_auth_cookie,
     headed_launch_error,
+    wait_for_login,
 )
 
 _DEFAULT_PROFILE_DIR = default_profile_path(
@@ -61,6 +62,55 @@ def _load_plugin_config(config_path: Path) -> tuple[str, str, str]:
     return proxy, str(Path(profile_dir).expanduser()), channel
 
 
+async def _watch_enter(done: asyncio.Event) -> None:
+    """保持浏览器事件循环运行，用户直接关窗时不阻塞在 input()。"""
+    if sys.stdin is None or not sys.stdin.isatty():
+        return
+    if sys.platform == "win32":
+        import msvcrt
+
+        while not done.is_set():
+            if msvcrt.kbhit() and msvcrt.getwch() in ("\r", "\n"):
+                done.set()
+                break
+            await asyncio.sleep(0.1)
+        return
+
+    loop = asyncio.get_running_loop()
+    fd = sys.stdin.fileno()
+    loop.add_reader(fd, done.set)
+    try:
+        await done.wait()
+    finally:
+        loop.remove_reader(fd)
+
+
+async def _login(
+    start_driver: Callable[[], Awaitable[Any]], profile_dir: str, proxy: str, channel: str,
+) -> bool:
+    session = await launch_session(
+        start_driver, channels=candidate_channels(channel), profile_dir=profile_dir, language="zh-CN",
+        proxy=proxy or None, headless=False,
+    )
+    done = asyncio.Event()
+    keyboard = None
+
+    def ready() -> None:
+        nonlocal keyboard
+        print("请在浏览器中登录 Google，完成后关闭窗口或在终端按 Enter 保存。")
+        keyboard = asyncio.create_task(_watch_enter(done))
+
+    try:
+        print(f"已启动浏览器: {session.channel or 'playwright-chromium'}")
+        return await wait_for_login(session.context, "zh-CN", done, ready, lambda: None)
+    finally:
+        done.set()
+        if keyboard:
+            keyboard.cancel()
+            await asyncio.gather(keyboard, return_exceptions=True)
+        await session.close()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="打开持久化浏览器登录 Google 账号，供 Google Lens 以图搜图复用")
     parser.add_argument("--config", default=str(_PLUGIN_DIR / "config.toml"), help="插件 config.toml 路径")
@@ -80,75 +130,25 @@ def main() -> int:
     channel = (args.channel or cfg_channel or "auto").strip().lower()
 
     try:
-        from playwright.sync_api import Error as PlaywrightError
-        from playwright.sync_api import sync_playwright
+        from playwright.async_api import Error as PlaywrightError
+        from playwright.async_api import async_playwright
     except ImportError:
         print("错误：当前 Python 环境未安装 playwright，请使用 MaiBot 的虚拟环境运行本脚本。", file=sys.stderr)
         return 1
 
-    prepare_profile_dir(Path(profile_dir), _DEFAULT_PROFILE_DIR)
     print(f"持久化目录: {profile_dir}")
     print("代理：已配置" if proxy else "代理：未启用")
     print(f"浏览器内核: {channel}")
 
-    candidates = candidate_channels(channel)
-
-    with sync_playwright() as p:
-        context = None
-        last_err = None
-        for ch in candidates:
-            kwargs: dict = {
-                "headless": False,
-                "locale": "zh-CN",
-                "viewport": {"width": 1280, "height": 800},
-                "args": LAUNCH_ARGS,
-            }
-            if proxy:
-                kwargs["proxy"] = browser_proxy(proxy)
-            if ch:
-                kwargs["channel"] = ch
-            try:
-                context = p.chromium.launch_persistent_context(user_data_dir=profile_dir, **kwargs)
-                print(f"已启动浏览器: {ch or 'playwright-chromium'}")
-                break
-            except (PlaywrightError, OSError) as exc:
-                last_err = exc
-                if not missing_browser(exc):
-                    break
-        if context is None:
-            print(headed_launch_error(last_err or RuntimeError()), file=sys.stderr)
-            return 1
-
-        logged_in = False
-
-        def check_login(*_):
-            nonlocal logged_in
-            try:
-                logged_in = has_auth_cookie(context.cookies("https://www.google.com"))
-            except PlaywrightError:
-                pass
-
-        try:
-            page = context.pages[0] if context.pages else context.new_page()
-            page.on("framenavigated", check_login)
-            page.goto("https://www.google.com/?hl=zh-CN", wait_until="domcontentloaded")
-            print("\n请在弹出的浏览器窗口中登录 Google 账号，完成后在终端按 Enter 键保存。")
-            try:
-                input()
-            except EOFError:
-                pass
-            check_login()
-        except PlaywrightError as exc:
-            print(f"登录页面无法访问或窗口已关闭：{type(exc).__name__}", file=sys.stderr)
-        finally:
-            try:
-                context.close()
-            except PlaywrightError:
-                pass
+    try:
+        prepare_profile_dir(Path(profile_dir), _DEFAULT_PROFILE_DIR)
+        logged_in = asyncio.run(_login(async_playwright().start, profile_dir, proxy, channel))
         if logged_in:
             remember_login(Path(profile_dir), _DEFAULT_PROFILE_DIR)
-
-    print("浏览器窗口已关闭。下次识图将复用此目录，是否已登录取决于窗口中的实际操作。")
+    except (PlaywrightError, OSError, ValueError) as exc:
+        print(headed_launch_error(exc), file=sys.stderr)
+        return 1
+    print("已保存 Google 登录状态。" if logged_in else "登录窗口已关闭，未确认 Google 登录状态。")
     return 0
 
 
