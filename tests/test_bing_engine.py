@@ -7,7 +7,7 @@ import unittest
 from plugins.google_search_plugin.core.compression import ResponseTooLarge
 from plugins.google_search_plugin.core.workers import WorkerPool
 from plugins.google_search_plugin.search_engines.bing import BingEngine
-from plugins.google_search_plugin.search_engines.html_base import HtmlStatusError
+from plugins.google_search_plugin.search_engines.html_base import HtmlStatusError, result_section
 
 
 def card(url, title, text=""):
@@ -54,11 +54,23 @@ class BingTests(unittest.IsolatedAsyncioTestCase):
         fake = '<ol id="b_results">' + card("https://fake.example", "fake") + "</ol>"
         first = card("https://example.org/page?q=a%26b", "first")
         second = '<ol id="b_results">' + card("https://second.example.org/", "second") + "</ol>"
-        for prefix in ("", f"<script>var t = '{fake}';</script>", f"<!-- {fake} -->"):
+        for prefix in ("", f"<script>var t = '{fake}';</script>", f"<!-- {fake} -->", f"<div title='{fake}'></div>"):
             with self.subTest(prefix=prefix[:10]):
                 rows = self.engine._parse_page_results(padding + prefix + first + second, [], 2)
                 self.assertEqual([r.title for r in rows], ["first", "second"])
                 self.assertEqual(rows[0].url, "https://example.org/page?q=a%26b")
+
+    def test_result_section_retains_full_markup_for_literal_tags_and_attributes(self):
+        from plugins.google_search_plugin.search_engines.bing import _CONTAINER
+
+        marker = '<ol id="b_results">'
+        padding = "<nav>other</nav>" * 600
+        for start in ("<iframe>", "<XMP>", "<!--", "<script>", "<div title='"):
+            with self.subTest(start=start):
+                html = padding + start + marker
+                self.assertIs(result_section(html, _CONTAINER), html)
+        clean = padding + "<script>alert('ok')</script>" + marker
+        self.assertEqual(result_section(clean, _CONTAINER), marker)
 
     async def test_empty_html_and_rate_limits_only_cool_down_the_affected_variant(self):
         html = card("https://example.org", "搜索测试")

@@ -39,7 +39,7 @@ _OTHER_TEXT = etree.XPath(
 _ICONS = etree.XPath(f".//span[{css_class('algoSlug_icon')}]")
 _IMAGES = etree.XPath(f"//a[{css_class('iusc')}]")
 _IMAGE_TAG = re.compile(
-    r"""<!--.*?(?:-->|\Z)|<(?P<raw>script|style|textarea|title)\b.*?(?:</(?P=raw)\s*>|\Z)"""
+    r"""<!--.*?(?:-->|\Z)|<(?P<raw>script|style|textarea|title|iframe|xmp|template|noscript)\b.*?(?:</(?P=raw)\s*>|\Z)"""
     r"""|<a(?P<attrs>\s(?:[^"'<>]++|"[^"]*"|'[^']*')*+)>""",
     re.IGNORECASE | re.DOTALL,
 )
@@ -51,6 +51,8 @@ def _image_metadata(html: str) -> Iterator[str]:
     for match in _IMAGE_TAG.finditer(html):
         attrs = match["attrs"]
         if not attrs or "iusc" not in attrs:
+            continue
+        if html.rfind("<", 0, match.start()) > html.rfind(">", 0, match.start()):
             continue
         fields = {m[1].lower(): m[2] or m[3] or m[4] or "" for m in _ATTRIBUTE.finditer(attrs)}
         if "iusc" in fields.get("class", "").split():

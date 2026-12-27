@@ -24,10 +24,12 @@ _DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 _REDIRECTS = frozenset({301, 302, 303, 307, 308})
-_RAW_OPEN = re.compile(r"<(!--|s(?:cript|tyle)\b|t(?:itle|emplate|extarea)\b|noscript\b)", re.I | re.ASCII)
+_RAW_OPEN = re.compile(
+    r"<(!--|(?:s(?:cript|tyle)|t(?:itle|emplate|extarea)|noscript|iframe|xmp)\b)", re.IGNORECASE | re.ASCII
+)
 _RAW_CLOSE = {
     tag: re.compile(rf"</{tag}\s*>", re.IGNORECASE)
-    for tag in ("script", "style", "noscript", "textarea", "title", "template")
+    for tag in ("script", "style", "noscript", "textarea", "title", "template", "iframe", "xmp")
 }
 _RAW_CLOSE["!--"] = re.compile("-->")
 
@@ -43,6 +45,8 @@ def result_section(html: str, container: re.Pattern[str], *earlier_markers: str)
         return html
     start = match.start()
     if start < 8192 or any(html.find(marker, 0, start) >= 0 for marker in earlier_markers):
+        return html
+    if html.rfind("<", 0, start) > html.rfind(">", 0, start):
         return html
     # 不能把脚本字符串、注释或模板中的 HTML 当作真实结果。
     offset = 0
