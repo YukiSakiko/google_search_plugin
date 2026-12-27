@@ -1,7 +1,7 @@
 """反向以图搜图流水线（Google Lens → Yandex → Bing 自动降级）。
 
 职责:
-- 串联 Google Lens、Yandex 和独立浏览器会话内的 Bing Visual Search
+- 串联 Google Lens 和独立的 Yandex、Bing Visual Search HTTP 识图
 - 基于图片内容哈希做 TTL 缓存，避免群聊重复发同一表情包时反复请求搜索引擎
 - 可选复用 ContentFetcher 对头部匹配页面补充网页正文
 - 直接输出结构化 Markdown 结果给 MaiBot Planner，由 Planner 结合对话上下文总结，不额外消耗插件内部 LLM
@@ -9,16 +9,17 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable
+from contextvars import ContextVar
+from io import BytesIO
+from pathlib import Path
+from typing import TYPE_CHECKING, NamedTuple
+from urllib.parse import urlsplit
 import asyncio
 import base64
 import binascii
 import logging
 import time
-from collections.abc import Awaitable
-from contextvars import ContextVar
-from pathlib import Path
-from typing import TYPE_CHECKING, NamedTuple
-from urllib.parse import urlsplit
 
 from ..core.cache import AsyncTTLCache
 from ..core.google_common import normalize_google_language
@@ -49,6 +50,7 @@ _MAX_CACHE_ENTRIES = 128
 _URL_CACHE_MAX_SECONDS = 60
 _LINKS_ONLY_RETRIES = (15, 60, 120, 240, 480, 600)
 _DEFAULT_PROFILE_DIR = Path(__file__).resolve().parent.parent / ".google_lens_profile"
+_DECODE_CHUNK = 128 * 1024
 
 
 class _CacheEntry(NamedTuple):
@@ -57,20 +59,38 @@ class _CacheEntry(NamedTuple):
     ttl: int
 
 
+class _PreparedImage(NamedTuple):
+    key: str
+    upload: bytes
+
+
 def _decode_image(data: str) -> bytes:
     if not data or len(data) > (MAX_IMAGE_BYTES + 2) // 3 * 4:
         raise ValueError("图片为空或超过 15 MiB")
     try:
-        return base64.b64decode(data, validate=True)
+        if len(data) <= _DECODE_CHUNK:
+            return base64.b64decode(data, validate=True)
+        # CPython 的 base64 解码长时间持有 GIL。分段让出执行权，不复制整条 ASCII 字符串。
+        with BytesIO() as decoded:
+            for start in range(0, len(data), _DECODE_CHUNK):
+                end = start + _DECODE_CHUNK
+                block = base64.b64decode(data[start:end], validate=True)
+                if end < len(data) and len(block) != _DECODE_CHUNK // 4 * 3:
+                    raise ValueError("填充符只能出现在末尾")
+                decoded.write(block)
+                if end < len(data):
+                    time.sleep(0)
+            return decoded.getvalue()
     except (binascii.Error, ValueError):
-        raise ValueError("图片数据无效") from None
+        pass
+    raise ValueError("图片数据无效") from None
 
 
-def _prepare(data: str | bytes) -> bytes:
+def _prepare(data: str | bytes, key: str = "") -> _PreparedImage:
     raw = _decode_image(data) if isinstance(data, str) else data
     if not raw or len(raw) > MAX_IMAGE_BYTES:
         raise ValueError("图片为空或超过 15 MiB")
-    return prepare_upload(raw)
+    return _PreparedImage(key or "image:" + compute_image_hash(raw), prepare_upload(raw))
 
 
 def _host_key(image_hash: str) -> str:
@@ -346,13 +366,15 @@ class ReverseImagePipeline:
         if not self._cfg.enabled or not any(engine.enabled for engine in (self.google_lens, self.yandex, self.bing)):
             raise ValueError("没有启用的识图引擎。")
 
-    async def _search_cached(
-        self, key: str, data: str | bytes, image_url: str = "",
-    ) -> _CacheEntry:
+    def _search_cached(
+        self, key: str, data: str | bytes | _PreparedImage, image_url: str = "",
+    ) -> Awaitable[_CacheEntry]:
         async def load() -> _CacheEntry:
             nonlocal data
             async with self._slots:
-                upload = await run_worker(_prepare, data, workers=self._workers)
+                if not isinstance(data, _PreparedImage):
+                    data = await run_worker(_prepare, data, key, workers=self._workers)
+                upload = data.upload
                 data = b""
                 output = await self.search_raw(image_bytes=upload, image_url=image_url)
                 del upload
@@ -375,7 +397,15 @@ class ReverseImagePipeline:
                     self._retry_counts.pop(key)
                 return _CacheEntry(text, output.engine, ttl)
 
-        return await self._image_cache.get_or_create(key, load, ttl=lambda entry: entry.ttl)
+        return self._image_cache.get_or_create(key, load, ttl=lambda entry: entry.ttl)
+
+    async def _search_by_content(self, data: str | bytes) -> _CacheEntry:
+        async with self._slots:
+            prepared = await run_worker(_prepare, data, workers=self._workers)
+        del data
+        request = self._search_cached(prepared.key, prepared)
+        del prepared
+        return await request
 
     async def _bounded_result(self, request: Awaitable[_CacheEntry]) -> str:
         try:
@@ -389,14 +419,10 @@ class ReverseImagePipeline:
         self._check_enabled()
         if image_hash.strip():
             request = self._search_cached(_host_key(image_hash), raw_b64)
-            del raw_b64
-            return await self._bounded_result(request)
-        async with self._slots:
-            raw = await run_worker(_decode_image, raw_b64, workers=self._workers)
+        else:
+            request = self._search_by_content(raw_b64)
         del raw_b64
-        request = self.run(image_bytes=raw)
-        del raw
-        return await request
+        return await self._bounded_result(request)
 
     async def _search_url(self, url: str) -> _CacheEntry:
         alias = compute_image_hash(url.encode())
@@ -407,12 +433,11 @@ class ReverseImagePipeline:
         async def load() -> _CacheEntry:
             async with self._slots:
                 image = await self.download_image_url(url)
-                if not image or len(image) > MAX_IMAGE_BYTES:
-                    raise ValueError("图片为空或超过 15 MiB")
-                digest = await run_worker(compute_image_hash, image, workers=self._workers)
-            key = "image:" + digest
-            request = self._search_cached(key, image, url)
+                prepared = await run_worker(_prepare, image, workers=self._workers)
             del image
+            key = prepared.key
+            request = self._search_cached(key, prepared, url)
+            del prepared
             entry = await request
             if entry.ttl > 0:
                 self._url_alias_cache.put(alias, key, ttl=min(_URL_CACHE_MAX_SECONDS, entry.ttl))
@@ -432,10 +457,9 @@ class ReverseImagePipeline:
         if not image_bytes or len(image_bytes) > MAX_IMAGE_BYTES:
             raise ValueError("图片为空或超过 15 MiB")
         if image_hash.strip():
-            key = _host_key(image_hash)
+            request = self._search_cached(_host_key(image_hash), image_bytes)
         else:
-            key = "image:" + await run_worker(compute_image_hash, image_bytes, workers=self._workers)
-        request = self._search_cached(key, image_bytes)
+            request = self._search_by_content(image_bytes)
         del image_bytes
         return await self._bounded_result(request)
 

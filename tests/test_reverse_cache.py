@@ -14,6 +14,26 @@ PNG = base64.b64decode(B64)
 
 
 class ReverseCacheTests(unittest.IsolatedAsyncioTestCase):
+    def test_large_decode_is_chunked_without_accepting_internal_padding(self):
+        decoded = base64.b64decode("ABCD" * (reverse._DECODE_CHUNK // 4 + 8))
+        self.assertEqual(reverse._decode_image(base64.b64encode(decoded).decode()), decoded)
+        invalid = "ABCD" * (reverse._DECODE_CHUNK // 4 - 1) + "AQ==AAAA"
+        with self.assertRaisesRegex(ValueError, "图片数据无效"):
+            reverse._decode_image(invalid)
+
+    async def test_no_hash_combines_decode_digest_and_thumbnail_in_one_worker(self):
+        pipe = self.pipeline()
+        with (
+            patch.object(reverse, "run_worker", wraps=reverse.run_worker) as run,
+            patch.object(reverse, "prepare_upload", return_value=b"thumbnail") as prepare,
+        ):
+            await pipe.run_from_base64(B64)
+        run.assert_awaited_once()
+        prepare.assert_called_once_with(PNG)
+        pipe.search_raw.assert_awaited_once_with(image_bytes=b"thumbnail", image_url="")
+        self.assertIsNotNone(pipe._image_cache.get("image:" + reverse.compute_image_hash(PNG)))
+        self.assertIsNone(pipe._image_cache.get("image:" + reverse.compute_image_hash(b"thumbnail")))
+
     def pipeline(self, **kwargs):
         pipe = reverse.ReverseImagePipeline(reverse_cfg=ReverseImageSection(**kwargs), backend_cfg=SearchBackendSection())
         pipe.search_raw = AsyncMock(return_value=ReverseImageOutput(engine="yandex", tags=["ok"]))
