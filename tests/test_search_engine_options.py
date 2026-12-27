@@ -12,6 +12,10 @@ from pydantic import ValidationError
 
 from plugins.google_search_plugin.config import EnginesSection, SearchBackendSection
 from plugins.google_search_plugin.pipelines.engine_chain import _build_common_cfg, _build_engine_dict
+from plugins.google_search_plugin.search_engines.anysearch import AnySearchEngine
+from plugins.google_search_plugin.search_engines.exa import ExaEngine
+from plugins.google_search_plugin.search_engines.tavily import TavilyEngine
+from plugins.google_search_plugin.search_engines.webz import WebzEngine
 
 
 class SearchEngineOptionTests(unittest.TestCase):
@@ -20,6 +24,22 @@ class SearchEngineOptionTests(unittest.TestCase):
         guard.start()
         self.addCleanup(guard.stop)
         self.common = _build_common_cfg(SearchBackendSection(timeout=27, max_results=5, proxy="http://127.0.0.1:7890"))
+
+    def test_standalone_engine_defaults_and_validation_match_plugin_configuration(self) -> None:
+        self.assertIs(TavilyEngine().include_raw_content, EnginesSection().tavily_include_raw_content)
+        self.assertTrue(TavilyEngine({"include_raw_content": True}).include_raw_content)
+        for params in ([], "", 0, False, [1]):
+            with self.subTest(params=params), self.assertRaises(ValueError):
+                AnySearchEngine({"params": params})
+        self.assertEqual(AnySearchEngine({"params": None}).params, {})
+        self.assertEqual(AnySearchEngine({"zone": "auto"}).zone, "")
+        for field in ("additional_queries", "include_domains", "exclude_domains"):
+            with self.subTest(option=field), self.assertRaises(ValueError):
+                ExaEngine({field: False})
+            self.assertEqual(ExaEngine({field: None})._build_payload("q", 1), ExaEngine()._build_payload("q", 1))
+        for country in ("bad", "C", "12", "中国", True):
+            with self.subTest(country=country), self.assertRaises(ValueError):
+                WebzEngine({"country": country})
 
     def test_anysearch_options_are_passed_exactly_with_parsed_json_parameters(self) -> None:
         params = {"library": "golang", "nested": {"paths": ["fmt", "net/http"]}}

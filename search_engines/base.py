@@ -9,12 +9,18 @@ from ..core.urls import is_http_url, normalize_url
 IMAGE_CANDIDATE_BATCH_SIZE = 8
 
 
+def result_limit(requested: int, configured: int, cap: int = 100) -> int:
+    """只有正整数能覆盖请求条数，尤其不能把 True 发送为 JSON 布尔值。"""
+    limit = requested if type(requested) is int and requested > 0 else configured
+    return max(1, min(limit, configured, cap))
+
+
 def image_candidate_limit(web_limit: int, requested: int | None = None) -> int:
     """图片下载需要备用链接，网页条数较少时仍允许取满一批候选。"""
     maximum = min(100, max(IMAGE_CANDIDATE_BATCH_SIZE, web_limit))
     if requested is None:
         return maximum
-    return min(requested if requested > 0 else web_limit, maximum)
+    return min(requested, maximum) if type(requested) is int and requested > 0 else max(1, min(web_limit, maximum))
 
 
 def load_api_keys(config: dict[str, Any]) -> list[str]:
@@ -86,7 +92,7 @@ class BaseSearchEngine:
         self.proxy = self.config.get("proxy") or None
 
     def _limit(self, requested: int) -> int:
-        return min(requested, self.max_results) if requested > 0 else self.max_results
+        return result_limit(requested, self.max_results)
 
     tidy_text = staticmethod(tidy_text)
     _is_valid_url = staticmethod(is_http_url)

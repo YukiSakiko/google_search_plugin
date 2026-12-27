@@ -17,7 +17,7 @@ class TavilyEngine(JsonApiEngine):
     def __init__(self, config: dict[str, Any] | None = None) -> None:
         super().__init__(config)
         self.search_depth = self.config.get("search_depth", "basic")
-        self.include_raw_content = self.config.get("include_raw_content", True)
+        self.include_raw_content = self.config.get("include_raw_content", False)
         self.include_answer = self.config.get("include_answer", True)
         self.topic = as_text(self.config.get("topic"))
         self.turbo = self.config.get("turbo", False)

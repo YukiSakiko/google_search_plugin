@@ -21,12 +21,15 @@ class AnySearchEngine(JsonApiEngine):
         self.tag = str(self.config.get("tag") or "").strip()
         self.zone = str(self.config.get("zone") or "").strip()
         self.language = str(self.config.get("language") or "").strip()
-        self.params = self.config.get("params") or {}
+        params = self.config.get("params")
+        self.params = {} if params is None else params
         self.format = self.config.get("format") or "json"
+        if self.zone == "auto":
+            self.zone = ""
         if self.zone not in ("", "cn", "intl"):
             raise ValueError("AnySearch zone must be empty, cn, or intl.")
         if not isinstance(self.params, dict):
-            raise TypeError("AnySearch params must be a JSON object.")
+            raise ValueError("AnySearch params must be a JSON object.")
         if self.format not in ("json", "markdown"):
             raise ValueError("AnySearch format must be json or markdown.")
 

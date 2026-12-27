@@ -43,7 +43,9 @@ class ExaEngine(JsonApiEngine):
         self._base_payload = self._prepare_options()
 
     def _string_list(self, field: str) -> list[str]:
-        value = self.config.get(field) or []
+        value = self.config.get(field)
+        if value is None:
+            return []
         if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
             raise ValueError(f"Exa {field} must be a list of strings.")
         return list(dict.fromkeys(item.strip() for item in value if item.strip()))

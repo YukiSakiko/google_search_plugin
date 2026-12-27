@@ -304,6 +304,18 @@ class WebzEngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([item.published_at for item in results], ["2026-11-20T07:15:00+08:00", "", "", ""])
         self.assertEqual([(item.snippet, item.abstract, item.content) for item in results], [(chunk, chunk, chunk)] * 4)
 
+    async def test_noninteger_request_count_uses_the_configured_integer_limit(self) -> None:
+        client = WebzEngine({"api_keys": [_TOKEN], "max_results": 7})
+        invalid_counts = (True, False, "2", None, 3.5)
+        context, session = session_context(*(response_context({"results": []}) for _ in invalid_counts))
+        with patch("aiohttp.ClientSession", return_value=context):
+            for requested in invalid_counts:
+                with self.subTest(requested=requested):
+                    await client.search("query", requested)
+                    count = session.post.call_args.kwargs["json"]["k"]
+                    self.assertIs(type(count), int)
+                    self.assertEqual(count, 7)
+
     async def test_k_is_capped_at_100(self) -> None:
         context, session = session_context(response_context({"results": []}))
         engine = WebzEngine({"api_keys": [_TOKEN], "max_results": 500})

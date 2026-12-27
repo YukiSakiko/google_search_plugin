@@ -127,9 +127,11 @@ class WebzEngine(JsonApiEngine):
 
     @classmethod
     def _clean_country(cls, value: Any) -> str:
+        if value is not None and not isinstance(value, str):
+            raise ValueError("国家或地区必须是两位英文字母")
         token = cls._clean_token(value, lower=False).upper()
         if token and (len(token) != 2 or not token.isascii() or not token.isalpha()):
-            return ""
+            raise ValueError("国家或地区必须是两位英文字母")
         return token
 
     @classmethod
@@ -137,7 +139,9 @@ class WebzEngine(JsonApiEngine):
         token = cls._clean_token(value, lower=True)
         if token in {"", "auto"}:
             return ""
-        return token if token in _SENTIMENTS else ""
+        if token not in _SENTIMENTS:
+            raise ValueError("Webz sentiment must be auto, positive, negative, or neutral.")
+        return token
 
     @staticmethod
     def _clamp_days(value: Any) -> int:

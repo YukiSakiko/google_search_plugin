@@ -18,7 +18,7 @@ import aiohttp
 from ..core.http import read_limited, session_scope
 from ..core.urls import is_http_url
 from ..core.workers import run_worker
-from .base import ApiKeyMixin
+from .base import ApiKeyMixin, result_limit
 
 
 def as_text(value: Any) -> str:
@@ -69,7 +69,7 @@ class JsonApiEngine(ApiKeyMixin):
         self._logger = logging.getLogger(type(self).__module__)
 
     def _limit(self, requested: int, cap: int = 100) -> int:
-        return min(requested if requested > 0 else self.max_results, self.max_results, cap)
+        return result_limit(requested, self.max_results, cap)
 
     def _provider_failure(self, reason: str) -> None:
         """独立调用保留空结果契约，搜索链需要区分服务故障与正常未命中。"""
