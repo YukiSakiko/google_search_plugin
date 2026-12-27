@@ -9,6 +9,7 @@ from urllib.parse import parse_qs, urlparse
 
 import aiohttp
 
+from ...core.http import session_scope
 from ...core.workers import run_worker
 from .base import (
     ReverseImageMatch,
@@ -166,19 +167,18 @@ class YandexVisualEngine(HttpReverseImageEngine):
         matches, tags = cls.parse_sites_html(html, max_results)
         return ReverseImageOutput(engine=cls.engine, matches=matches, tags=tags)
 
-    async def _search(
-        self, session: aiohttp.ClientSession, image_bytes: bytes | None, image_url: str, max_results: int
-    ) -> ReverseImageOutput:
-        params = {"rpt": "imageview", "cbir_page": "sites"}
-        if image_bytes:
-            cbir_id, image_url = await self._upload_image(session, image_bytes)
-            if cbir_id:
-                params["cbir_id"] = cbir_id
-            elif not image_url:
-                raise ProviderError("上传结果中缺少图片标识")
-        if "cbir_id" not in params:
-            params["url"] = image_url
-        response = await self.request(session, _YANDEX_SEARCH_URL, params=params)
+    async def _search(self, image_bytes: bytes | None, image_url: str, max_results: int) -> ReverseImageOutput:
+        async with session_scope(self._transport) as session:
+            params = {"rpt": "imageview", "cbir_page": "sites"}
+            if image_bytes:
+                cbir_id, image_url = await self._upload_image(session, image_bytes)
+                if cbir_id:
+                    params["cbir_id"] = cbir_id
+                elif not image_url:
+                    raise ProviderError("上传结果中缺少图片标识")
+            if "cbir_id" not in params:
+                params["url"] = image_url
+            response = await self.request(session, _YANDEX_SEARCH_URL, params=params)
         if response.redirect:
             raise ProviderError("未获得对应的识图结果页")
         return await run_worker(self._parse_results, response.body, max_results, workers=self._workers)

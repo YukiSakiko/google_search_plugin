@@ -11,7 +11,7 @@ from dataclasses import dataclass
 import aiohttp
 from lxml import etree
 
-from ...core.http import HttpTransport, ResponseTooLarge, read_limited, session_scope
+from ...core.http import HttpTransport, ResponseTooLarge, read_limited
 from ...core.image_media import detect_image_mime_and_ext
 from ...core.urls import is_http_url
 from ...core.workers import WorkerPool
@@ -36,6 +36,22 @@ class ChallengeError(ProviderError):
 class VisualResponse:
     body: bytes
     redirect: str = ""
+
+
+def check_status(status: int, location: str) -> str:
+    """只返回待校验的跳转目标，不自动向下一跳重发图片。"""
+    if status in (403, 429):
+        raise ChallengeError(f"服务限制访问（HTTP {status}）")
+    if status in (301, 302, 303, 307, 308):
+        target = location.strip()
+        if any(word in target.lower() for word in ("captcha", "challenge", "/login", "login.live.com")):
+            raise ChallengeError("需要登录或完成验证")
+        if not target:
+            raise ProviderError("服务返回了无效的跳转")
+        return target
+    if status != 200:
+        raise ProviderError(f"请求失败（HTTP {status}）")
+    return ""
 
 
 class HttpReverseImageEngine(ABC):
@@ -88,17 +104,8 @@ class HttpReverseImageEngine(ABC):
             allow_redirects=False,
             timeout=aiohttp.ClientTimeout(total=self.timeout, sock_connect=min(self.timeout, 5)),
         ) as response:
-            if response.status in (403, 429):
-                raise ChallengeError(f"服务限制访问（HTTP {response.status}）")
-            if response.status in (301, 302, 303, 307, 308):
-                target = response.headers.get("Location", "").strip()
-                if any(word in target.lower() for word in ("captcha", "challenge", "/login", "login.live.com")):
-                    raise ChallengeError("需要登录或完成验证")
-                if not target:
-                    raise ProviderError("服务返回了无效的跳转")
+            if target := check_status(response.status, response.headers.get("Location", "")):
                 return VisualResponse(b"", target)
-            if response.status != 200:
-                raise ProviderError(f"请求失败（HTTP {response.status}）")
             return VisualResponse(await read_limited(response, max_bytes))
 
     async def search(
@@ -115,8 +122,8 @@ class HttpReverseImageEngine(ABC):
         if max_results < 1:
             return ReverseImageOutput(engine=self.engine)
         try:
-            async with asyncio.timeout(self.timeout), session_scope(self._transport) as session:
-                return await self._search(session, image_bytes, image_url, max_results)
+            async with asyncio.timeout(self.timeout):
+                return await self._search(image_bytes, image_url, max_results)
         except ChallengeError as exc:
             self._cooldown_until = time.monotonic() + 60
             return ReverseImageOutput(engine=self.engine, captcha_triggered=True, error=str(exc))
@@ -133,9 +140,7 @@ class HttpReverseImageEngine(ABC):
         return ReverseImageOutput(engine=self.engine, error=error)
 
     @abstractmethod
-    async def _search(
-        self, session: aiohttp.ClientSession, image_bytes: bytes | None, image_url: str, max_results: int
-    ) -> ReverseImageOutput: ...
+    async def _search(self, image_bytes: bytes | None, image_url: str, max_results: int) -> ReverseImageOutput: ...
 
     async def aclose(self) -> None:
         self._closed = True
