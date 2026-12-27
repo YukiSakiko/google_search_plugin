@@ -17,7 +17,7 @@ from .config_migration import build_legacy_upgrade_template, migrate_raw_config
 from .config_ui import build_config_ui_schema
 from .core.runtime import PluginRuntime, RetiredRuntimes
 from .lens_widgets import LensWidgets
-from .tool_handlers import SearchTools
+from .tool_handlers import TOOL_RPC_LIMITS, SearchTools
 
 logger = logging.getLogger(__name__)
 
@@ -126,33 +126,15 @@ class GoogleSearchPlugin(SearchTools, LensWidgets, MaiBotPlugin):
     def _configured_component_states(self) -> dict[str, tuple[str, bool]]:
         return _component_states(self._effective_config())
 
-    def _web_search_rpc_timeout_ms(self) -> int:
-        cfg = self._effective_config()
-        backend = cfg.search_backend
-        search = min(backend.timeout * 2, 45)
-        return (cfg.models.llm_timeout_seconds + search + backend.content_timeout + 15) * 1000
-
-    def _reverse_image_rpc_timeout_ms(self) -> int:
-        from .pipelines.reverse_image_pipeline import reverse_rpc_budget
-
-        cfg = self._effective_config()
-        return reverse_rpc_budget(cfg.reverse_image, cfg.search_backend) * 1000
-
     def get_components(self) -> list[dict[str, Any]]:
-        """禁用的工具也要注册，便于宿主热启用。RPC 超时由声明顶层 metadata 指定。"""
+        """热更新不会重新注册组件，因此禁用的工具也要声明，并预留所有合法配置的最大时长。"""
         components = super().get_components()
         states = self._configured_component_states()
-        timeouts = {
-            "web_search": self._web_search_rpc_timeout_ms(),
-            "image_search": 30_000,
-            "reverse_image_search": self._reverse_image_rpc_timeout_ms(),
-            "abbreviation_translate": (self._effective_config().translation.timeout_seconds + 5) * 1000,
-        }
         for component in components:
             name = component["name"]
             metadata = component["metadata"]
-            if name in timeouts:
-                metadata["timeout_ms"] = timeouts[name]
+            if name in TOOL_RPC_LIMITS:
+                metadata["timeout_ms"] = TOOL_RPC_LIMITS[name] * 1000
             if name in states:
                 metadata["enabled"] = states[name][1]
         return components

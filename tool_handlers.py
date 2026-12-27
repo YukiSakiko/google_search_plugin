@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
-from typing import Any
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import TYPE_CHECKING, Any
 
 from maibot_sdk import Tool
 from maibot_sdk.types import ToolParameterInfo, ToolParamType
@@ -12,8 +15,37 @@ from maibot_sdk.types import ToolParameterInfo, ToolParamType
 from .core.urls import is_http_url
 from .pipelines.public_fetch import MAX_IMAGE_BYTES
 
+if TYPE_CHECKING:
+    from .config import GoogleSearchPluginConfig
+    from .core.runtime import PluginRuntime
+
 logger = logging.getLogger(__name__)
 _URL_PREFIX = re.compile(r"^(?:[a-z][a-z0-9+.-]*://|data:|file:|https?:|javascript:)", re.I)
+_SEARCH_LIMIT = 45
+_WEB_OVERHEAD = 15
+_TRANSLATION_OVERHEAD = 5
+_RPC_MARGIN = 2
+TOOL_RPC_LIMITS = {
+    "web_search": _SEARCH_LIMIT + 60 + 300 + _WEB_OVERHEAD,
+    "abbreviation_translate": 60 + _TRANSLATION_OVERHEAD,
+    "image_search": 30,
+    "reverse_image_search": 60,
+}
+
+
+def _tool_budget(tool: str, cfg: GoogleSearchPluginConfig, direct_url: bool) -> int:
+    backend = cfg.search_backend
+    if tool == "web_search":
+        search = 0 if direct_url else min(2 * backend.timeout, _SEARCH_LIMIT)
+        fetch = backend.content_timeout if direct_url or backend.fetch_content else 0
+        return search + fetch + cfg.models.llm_timeout_seconds + _WEB_OVERHEAD
+    if tool == "abbreviation_translate":
+        return cfg.translation.timeout_seconds + _TRANSLATION_OVERHEAD
+    if tool == "reverse_image_search" and cfg.reverse_image.enabled:
+        from .pipelines.reverse_image_pipeline import reverse_rpc_budget
+
+        return reverse_rpc_budget(cfg.reverse_image, backend)
+    return TOOL_RPC_LIMITS[tool]
 
 
 def _first_string(*values: Any) -> str:
@@ -30,10 +62,29 @@ def _error(name: str, content: str) -> dict[str, Any]:
 
 def _failed(name: str, exc: Exception, message: str) -> dict[str, Any]:
     logger.warning("%s 调用失败 (%s)", name, type(exc).__name__)
+    if isinstance(exc, TimeoutError):
+        message = "操作超时，请稍后再试。"
     return _error(name, message)
 
 
 class SearchTools:
+    @asynccontextmanager
+    async def _tool_runtime(self, tool: str, *, direct_url: bool = False) -> AsyncIterator[PluginRuntime]:
+        # 旧浏览器的释放也计入本次预算。等待期间若又发生热更新，按实际拿到的配置重新计算。
+        started = asyncio.get_running_loop().time()
+        config = self._effective_config()
+
+        def cutoff(cfg: GoogleSearchPluginConfig) -> float:
+            return started + min(_tool_budget(tool, cfg, direct_url), TOOL_RPC_LIMITS[tool]) - _RPC_MARGIN
+
+        async with asyncio.timeout_at(cutoff(config)) as deadline:
+            async with self._use_runtime(
+                browser=tool == "reverse_image_search" and config.reverse_image.enabled
+            ) as runtime:
+                if runtime.config is not config:
+                    deadline.reschedule(cutoff(runtime.config))
+                yield runtime
+
     @Tool(
         "web_search",
         description="联网搜索和网页阅读。需要核实事实、查找最新信息或总结指定网页时使用。",
@@ -70,7 +121,7 @@ class SearchTools:
             return _error(tool, "请提供完整的公网 HTTP 或 HTTPS 链接，地址中不要包含账号或密码。")
         topic = _first_string(tavily_topic).lower()
         try:
-            async with self._use_runtime() as runtime:
+            async with self._tool_runtime(tool, direct_url=as_url) as runtime:
                 if as_url:
                     content = await runtime.url.run(question)
                 else:
@@ -118,7 +169,7 @@ class SearchTools:
         if type(max_results) is not int or max_results < 1:
             return _error(tool, "翻译结果数量必须为正整数。")
         try:
-            async with self._use_runtime() as runtime:
+            async with self._tool_runtime(tool) as runtime:
                 if not runtime.config.translation.enabled:
                     return _error(tool, "翻译功能已禁用")
                 result = await runtime.translator.translate(term)
@@ -160,7 +211,7 @@ class SearchTools:
         if not query:
             return _error(tool, "关键词为空，无法搜索图片。")
         try:
-            async with self._use_runtime() as runtime:
+            async with self._tool_runtime(tool) as runtime:
                 if not runtime.config.actions.image_search_enabled:
                     return _error(tool, "图片搜索功能未启用")
                 status, b64, url, mime = await runtime.images.find_unique_image_media(query)
@@ -246,7 +297,7 @@ class SearchTools:
             return _error(tool, "缺少当前会话信息，无法按消息编号读取图片。")
 
         try:
-            async with self._use_runtime(browser=True) as runtime:
+            async with self._tool_runtime(tool) as runtime:
                 if not runtime.config.reverse_image.enabled:
                     return _error(tool, "以图搜图功能未启用")
                 pipeline = runtime.reverse

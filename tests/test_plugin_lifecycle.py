@@ -43,6 +43,106 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("translator", before)
         self.assertFalse(self.plugin._runtime.chain._instances)
 
+    async def test_cold_registration_covers_later_timeout_increases(self):
+        def timeouts(plugin):
+            return {
+                item["name"]: item["metadata"]["timeout_ms"]
+                for item in plugin.get_components()
+                if item["type"] == "TOOL"
+            }
+
+        plugin = create_plugin()
+        plugin._set_context(self.ctx)
+        raw = plugin.build_default_config()
+        raw["search_backend"].update(timeout=1, content_timeout=1)
+        raw["models"]["llm_timeout_seconds"] = 1
+        raw["translation"]["timeout_seconds"] = 1
+        raw["reverse_image"].update(google_lens_enabled=False, yandex_enabled=False)
+        plugin.set_plugin_config(raw)
+        registered = timeouts(plugin)
+        self.assertEqual(
+            registered,
+            {
+                "web_search": 420_000,
+                "abbreviation_translate": 65_000,
+                "reverse_image_search": 60_000,
+                "image_search": 30_000,
+            },
+        )
+        await plugin.on_load()
+        self.addAsyncCleanup(plugin.on_unload)
+
+        original_timeout = asyncio.timeout_at
+        deadlines = []
+
+        def trace_deadline(when):
+            limit = original_timeout(when)
+            deadlines.append(limit)
+            return limit
+
+        async def check_budget(tool, seconds, *, direct_url=False):
+            with patch.object(asyncio, "timeout_at", side_effect=trace_deadline):
+                start = asyncio.get_running_loop().time()
+                async with plugin._tool_runtime(tool, direct_url=direct_url):
+                    deadline = deadlines[-1].when()
+                    self.assertGreaterEqual(deadline, start + seconds)
+                    self.assertLessEqual(deadline, asyncio.get_running_loop().time() + seconds)
+
+        await check_budget("web_search", 17)
+        await check_budget("web_search", 15, direct_url=True)
+        await check_budget("abbreviation_translate", 4)
+        await check_budget("reverse_image_search", 5)
+
+        raw["search_backend"].update(timeout=120, content_timeout=60)
+        raw["models"]["llm_timeout_seconds"] = 300
+        raw["translation"]["timeout_seconds"] = 60
+        raw["reverse_image"].update(google_lens_enabled=True, yandex_enabled=True)
+        plugin.set_plugin_config(raw)
+        await plugin.on_config_update("self", raw, "test")
+        self.assertEqual(timeouts(plugin), registered)
+        await check_budget("web_search", 418)
+        await check_budget("web_search", 373, direct_url=True)
+        await check_budget("abbreviation_translate", 63)
+        await check_budget("reverse_image_search", 58)
+        await check_budget("image_search", 28)
+
+    async def test_tool_deadline_releases_runtime_and_external_cancel_propagates(self):
+        runtime = self.plugin._runtime
+        entered = asyncio.Event()
+
+        async def blocked(*args, **kwargs):
+            entered.set()
+            await asyncio.Future()
+
+        runtime.search = SimpleNamespace(run=blocked, aclose=AsyncMock())
+        with patch("plugins.google_search_plugin.tool_handlers._tool_budget", return_value=2):
+            result = await asyncio.wait_for(self.plugin.handle_web_search("timeout"), 1)
+        self.assertFalse(result["success"])
+        self.assertIn("超时", result["content"])
+        self.assertFalse(runtime._active)
+        entered.clear()
+        task = asyncio.create_task(self.plugin.handle_web_search("cancel"))
+        await asyncio.wait_for(entered.wait(), 1)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertFalse(runtime._active)
+
+    async def test_reverse_deadline_includes_wait_for_previous_browser(self):
+        async def blocked():
+            await asyncio.Future()
+
+        with (
+            patch.object(self.plugin._retired, "wait_for_browser", side_effect=blocked),
+            patch("plugins.google_search_plugin.tool_handlers._tool_budget", return_value=2),
+        ):
+            result = await asyncio.wait_for(
+                self.plugin.handle_reverse_image_search(image_url="https://example.org/test.png"), 1
+            )
+        self.assertFalse(result["success"])
+        self.assertIn("超时", result["content"])
+        self.assertNotIn("reverse", vars(self.plugin._runtime))
+
     async def test_global_config_invalidation_preserves_lens_and_avoids_component_rpc(self):
         runtime = self.plugin._runtime
         runtime.reverse = SimpleNamespace(aclose=AsyncMock())
