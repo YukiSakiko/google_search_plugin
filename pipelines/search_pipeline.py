@@ -15,7 +15,6 @@ from typing import TYPE_CHECKING, NamedTuple
 
 from ..core.cache import AsyncTTLCache
 from ..core.urls import is_http_url
-from ..search_engines.registry import ENGINE_SPECS
 from .llm_runner import LLMCallError
 from .prompts import build_summarize_prompt, format_results_for_prompt
 
@@ -34,17 +33,39 @@ class _Answer(NamedTuple):
     cacheable: bool = True
 
 
-def _format_direct_results(results: list[SearchResult], max_content_length: int | None = None) -> str:
-    """直接展示 API 提供的正文片段,不调用网页抓取或总结模型。"""
+def _source_link(index: int, result: SearchResult) -> str:
+    title = " ".join(result.title.splitlines()).replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
+    return f"{index}. [{title}]({result.url})"
+
+
+def _format_direct_results(
+    results: list[SearchResult], max_content_length: int | None = None, max_total_chars: int = 24_000,
+) -> str:
+    """按排名优先保留完整条目。仅当首条本身超出总预算时才截短首条。"""
     sections: list[str] = []
+    remaining = max_total_chars if max_total_chars > 0 else None
     for index, result in enumerate(results, start=1):
-        header = f"{index}. [{result.title}]({result.url})"
+        header = _source_link(index, result)
         if result.published_at:
             header += f"\n发布时间：{result.published_at}"
         content = (result.content or result.abstract or result.snippet).strip()
-        if max_content_length is not None and max_content_length > 0 and len(content) > max_content_length:
-            content = content[:max_content_length] + "..."
+        limit = max_content_length if max_content_length and max_content_length > 0 else len(content)
+        truncated = len(content) > limit
+        length = len(header) + (1 + min(len(content), limit) + 3 * truncated if content else 0)
+        if remaining is not None:
+            if length > remaining:
+                if sections:
+                    break
+                if remaining <= len(header) + 4:
+                    return "结果链接过长，无法在当前字数限制内展示。"[:remaining]
+                limit = remaining - len(header) - 4
+                truncated = True
+            remaining -= length + 2
+        if truncated:
+            content = content[:limit] + "..."
         sections.append(f"{header}\n{content}" if content else header)
+        if remaining is not None and remaining <= 0:
+            break
     return "\n\n".join(sections)
 
 
@@ -105,17 +126,19 @@ class SearchPipeline:
         if not results:
             return _Answer(f"关于「{question}」，我没有找到相关的网络信息。", cacheable=False)
 
-        if ENGINE_SPECS[last_engine].direct:
+        if response.delivery_mode == "direct":
             logger.info("%s 直接返回 API 搜索内容,跳过网页抓取与本地 LLM 总结", last_engine)
             # Keenable 和 Webz 按结果条数控制篇幅，不截断服务商返回的片段。
             limit = None if last_engine in {"keenable", "webz"} else self._backend.max_content_length
-            return _Answer(_format_direct_results(results, limit))
+            return _Answer(_format_direct_results(results, limit, self._backend.max_total_direct_chars))
 
-        if last_engine == "deepseek" and response.inline_answer:
-            logger.info("DeepSeek 服务端已生成完整解答，直接返回并跳过本地 LLM 二次总结")
+        direct = response.delivery_mode == "direct_answer" or (
+            last_engine == "tavily" and self._backend.prefer_tavily_answer
+        )
+        if direct and response.inline_answer and response.inline_answer.strip():
             answer = response.inline_answer.strip()
-            sources = (r for r in results if r.rank >= 0 and is_http_url(r.url))
-            external_links = [f"{idx}. [{r.title}]({r.url})" for idx, r in enumerate(islice(sources, 8), start=1)]
+            sources = (r for r in results if is_http_url(r.url))
+            external_links = [_source_link(idx, r) for idx, r in enumerate(islice(sources, 8), start=1)]
             if external_links:
                 answer += "\n\n【参考来源】：\n" + "\n".join(external_links)
             return _Answer(answer)

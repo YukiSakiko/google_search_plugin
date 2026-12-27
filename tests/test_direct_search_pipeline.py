@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 from plugins.google_search_plugin.config import EnginesSection, SearchBackendSection
 from plugins.google_search_plugin.pipelines.engine_chain import EngineChain, SearchResponse
 from plugins.google_search_plugin.pipelines.llm_runner import LLMCallError
-from plugins.google_search_plugin.pipelines.search_pipeline import SearchPipeline
+from plugins.google_search_plugin.pipelines.search_pipeline import SearchPipeline, _format_direct_results
 from plugins.google_search_plugin.search_engines.base import SearchResult
 from plugins.google_search_plugin.search_engines.registry import EngineSpec
 from provider_http import response_context, session_context
@@ -121,6 +121,7 @@ class DirectSearchPipelineTests(unittest.IsolatedAsyncioTestCase):
     async def test_cache_weight_limit_does_not_truncate_a_large_direct_answer(self) -> None:
         content = "汉" * 1_100_000 + "last line"
         pipeline, engines, _, _ = _pipeline("keenable", [_result(content=content)])
+        pipeline._backend.max_total_direct_chars = 0
         self.addAsyncCleanup(pipeline.aclose)
         for _ in range(3):
             answer = await pipeline.run("q", bot_name="bot")
@@ -129,6 +130,37 @@ class DirectSearchPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((await pipeline.run("other", bot_name="bot")).endswith(content))
         self.assertTrue((await pipeline.run("q", bot_name="bot")).endswith(content))
         self.assertEqual(engines.search_with_fallback.await_count, 3)
+
+    async def test_direct_budget_keeps_whole_results_and_limits_single_oversized_answer(self):
+        row = _result("List [API]", content="片" * 13_000, published_at="2026-11-01")
+        pipeline, _, fetcher, llm = _pipeline("webz", [row, row])
+        self.addAsyncCleanup(pipeline.aclose)
+        answer = await pipeline.run("q")
+        self.assertIn(r"[List \[API\]]", answer)
+        self.assertEqual(answer.count("片"), 13_000)
+        self.assertEqual(answer.count("发布时间"), 1)
+        fetcher.fetch_batch.assert_not_awaited()
+        llm.generate.assert_not_awaited()
+        for size in (1, 24, 70, 250, 24_000):
+            capped = _format_direct_results([_result(content="大" * 25_000)], max_total_chars=size)
+            self.assertLessEqual(len(capped), size)
+            if size > 100:
+                self.assertTrue(capped.endswith("..."))
+                self.assertIn("https://example.com/article", capped)
+
+    async def test_tavily_direct_answer_requires_opt_in_and_nonblank_answer(self):
+        summary = _result("Tavily Summary", url="", rank=-1, content="Inline")
+        pipeline, engines, fetcher, llm = _pipeline("tavily", [summary, _result("a[b]c")])
+        pipeline._backend.prefer_tavily_answer = True
+        self.addAsyncCleanup(pipeline.aclose)
+        answer = await pipeline.run("one")
+        self.assertTrue(answer.startswith("Inline"))
+        self.assertIn(r"[a\[b\]c]", answer)
+        fetcher.fetch_batch.assert_not_awaited()
+        llm.generate.assert_not_awaited()
+        engines.search_with_fallback.return_value = SearchResponse([_result()], "tavily")
+        self.assertEqual(await pipeline.run("two"), "Model-generated summary")
+        llm.generate.assert_awaited_once()
 
     async def test_delayed_session_close_does_not_mix_concurrent_tavily_answers(self) -> None:
         backend = SearchBackendSection(engine_order=["tavily"])
