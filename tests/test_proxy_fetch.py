@@ -134,6 +134,23 @@ class ProxyFetchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.received, [(f"http://{_PINNED_IP}/private", _HOSTS[0], None)])
         self.assertEqual(self.resolve.await_count, 1)
 
+    async def test_only_explicitly_trusted_proxy_can_resolve_hostnames(self):
+        self.resolve.side_effect = public.PublicFetchError("目标不是公网地址")
+        url = "http://alpha.example.org/report"
+        with self.assertRaisesRegex(public.PublicFetchError, "不是公网"):
+            await self.download(url)
+        self.assertFalse(self.received)
+        self.pool = public.PublicFetchPool(self.proxy, strict_proxy_pinning=False)
+        self.addAsyncCleanup(self.pool.aclose)
+        self.assertEqual((await self.download(url)).body, b"alpha.example.org")
+        for host in ("0x7f000001", "127.0.0.1", "0x7f.0.0.1", "198.18.0.1", "[::1]", "user@example.org"):
+            with self.subTest(host=host), self.assertRaises(public.PublicFetchError):
+                await self.download(f"http://{host}/")
+        with self.assertRaisesRegex(public.PublicFetchError, "不是公网"):
+            await self.download("http://alpha.example.org/private")
+        self.assertEqual(self.resolve.await_count, 1)
+        self.assertEqual(self.received, [(url, _HOSTS[0], None), ("http://alpha.example.org/private", _HOSTS[0], None)])
+
     async def test_pinning_preserves_signed_query_and_canonicalizes_international_domain(self):
         await self.download("http://例子.测试/中文?sig=a%2fb%3F%26%23")
         self.assertEqual(

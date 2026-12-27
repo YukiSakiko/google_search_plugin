@@ -3,11 +3,12 @@
 import asyncio
 import gzip
 import socket
+import tracemalloc
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from aiohttp import web
+from aiohttp import TraceConfig, web
 from aiohttp.test_utils import TestServer
 from plugins.google_search_plugin.pipelines import public_fetch as public
 from yarl import URL
@@ -81,7 +82,7 @@ class AddressTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_image_headers_checked_across_chunks_with_early_abort(self):
         async def invalid():
-            yield b"<!doctype html>" * 5
+            yield b"<!doctype ht"
             self.fail("should not consume the next block")
 
         async def valid():
@@ -94,6 +95,62 @@ class AddressTests(unittest.IsolatedAsyncioTestCase):
             await public._read_body(response, 256, True)
         response.content.iter_chunked.return_value = valid()
         self.assertTrue((await public._read_body(response, 256, True)).startswith(b"\x89PNG"))
+
+    async def test_compatible_avif_brand_can_span_short_chunks(self):
+        body = b"\x00\x00\x00\x14ftypmif1" + bytes(4) + b"avif"
+
+        async def chunks():
+            for start in range(0, len(body), 4):
+                yield body[start : start + 4]
+
+        response = SimpleNamespace(headers={}, content_length=None, content=MagicMock())
+        response.content.iter_chunked.return_value = chunks()
+        self.assertEqual(await public._read_body(response, 256, True), body)
+
+    async def test_single_chunk_reused_and_multi_chunk_peak_bounded(self):
+        block = b"single"
+
+        async def chunks(count):
+            for _ in range(count):
+                yield block if count == 1 else b"x" * 65536
+
+        response = SimpleNamespace(headers={}, content_length=None, content=MagicMock())
+        response.content.iter_chunked.return_value = chunks(1)
+        self.assertIs(await public._read_body(response, 256, False), block)
+        response.content.iter_chunked.return_value = chunks(80)
+        measuring = not tracemalloc.is_tracing()
+        if measuring:
+            tracemalloc.start()
+        try:
+            payload = await public._read_body(response, public.MAX_IMAGE_BYTES, False)
+            self.assertEqual(len(payload), 5 * 1024 * 1024)
+            if measuring:
+                self.assertLess(tracemalloc.get_traced_memory()[1], 11 * 1024 * 1024)
+        finally:
+            if measuring:
+                tracemalloc.stop()
+
+    async def test_real_html_limit_stops_chunked_and_compressed_three_mib(self):
+        async def chunks():
+            nonlocal count
+            for _ in range(48):
+                count += 1
+                yield bytes(65536)
+
+        async def bomb():
+            yield gzip.compress(bytes(3 * 1024 * 1024))
+            self.fail("压缩炸弹不应继续读取后续块")
+
+        count = 0
+        response = SimpleNamespace(headers={}, content_length=None, content=MagicMock())
+        response.content.iter_chunked.return_value = chunks()
+        with self.assertRaisesRegex(public.ResponseTooLarge, "过大"):
+            await public._read_body(response, public.MAX_HTML_BYTES, False)
+        self.assertEqual(count, 33)
+        response.headers["Content-Encoding"] = "gzip"
+        response.content.iter_chunked.return_value = bomb()
+        with self.assertRaisesRegex(public.ResponseTooLarge, "解压后"):
+            await public._read_body(response, public.MAX_HTML_BYTES, False)
 
 
 class DownloadIntegrationTests(unittest.IsolatedAsyncioTestCase):
@@ -120,6 +177,19 @@ class DownloadIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def serve(self, request):
         self.received.append((request.path, request.headers, request.transport))
         self.raw_paths.append(request.raw_path)
+        if request.path == "/image-redirect":
+            raise web.HTTPFound("/image")
+        if request.path == "/image":
+            headers = {
+                "ETag": '"image-42"',
+                "Last-Modified": "Mon, 01 Jan 2024 00:00:00 GMT",
+                "Cache-Control": "max-age=30",
+            }
+            if request.headers.get("If-None-Match") == headers["ETag"]:
+                return web.Response(status=304, headers=headers)
+            return web.Response(body=b"\x89PNG\r\n\x1a\n" + bytes(16), headers=headers)
+        if request.path == "/not-modified":
+            return web.Response(status=304)
         if request.path == "/signed-redirect":
             return web.Response(status=302, headers={"Location": "/signed%2Ddoc?a=%2F%26%3D%2B%23%3F"})
         if request.path == "/redirect":
@@ -159,6 +229,69 @@ class DownloadIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.received[1][1]["Host"], self.origin.split("//")[1])
         self.assertIs(self.received[0][2], self.received[1][2])
         self.assertEqual(self.dns.await_count, 1)
+
+    async def test_validators_only_apply_to_original_image_and_304_needs_condition(self):
+        async def download(path, **kwargs):
+            return await public.fetch_public_resource(
+                self.origin + path,
+                proxy=None,
+                timeout=3,
+                max_bytes=1024,
+                image_only=True,
+                user_agent="fixture-agent",
+                pool=self.pool,
+                **kwargs,
+            )
+
+        resource = await download("/image")
+        self.assertEqual(resource.etag, '"image-42"')
+        self.assertEqual(resource.cache_control, "max-age=30")
+        self.assertEqual(self.received[-1][1]["User-Agent"], "fixture-agent")
+        for path in ("/image", "/image-redirect"):
+            result = await download(path, etag=resource.etag, last_modified=resource.last_modified)
+            self.assertEqual(result.not_modified, path == "/image")
+            if result.not_modified:
+                self.assertEqual(result.body, b"")
+                self.assertEqual(self.received[-1][1]["If-Modified-Since"], resource.last_modified)
+            else:
+                self.assertEqual(result.body, resource.body)
+                self.assertEqual((result.etag, result.last_modified), ("", ""))
+                self.assertNotIn("If-None-Match", self.received[-1][1])
+                self.assertNotIn("If-Modified-Since", self.received[-1][1])
+        with self.assertRaisesRegex(public.PublicFetchError, "304"):
+            await download("/not-modified", etag="*", last_modified="x\r\nCookie: sensitive")
+        self.assertNotIn("Cookie", self.received[-1][1])
+        with (
+            patch.object(public, "_read_body", side_effect=AssertionError("应在读正文前拒绝")),
+            self.assertRaisesRegex(public.PublicFetchError, "类型"),
+        ):
+            await download("/body")
+
+    async def test_happy_eyeballs_with_stalled_ipv6_and_real_ipv4_trace(self):
+        loop = asyncio.get_running_loop()
+        original = loop.sock_connect
+        attempted = []
+
+        async def connect(sock, address):
+            attempted.append(address[0])
+            if sock.family == socket.AF_INET6:
+                await asyncio.sleep(30)
+            else:
+                await original(sock, address)
+
+        trace = TraceConfig()
+        on_start = AsyncMock()
+        trace.on_request_start.append(on_start)
+        self.pool = public.PublicFetchPool(strict_proxy_pinning=False, trace_configs=[trace])
+        self.addAsyncCleanup(self.pool.aclose)
+        self.dns.side_effect = None
+        self.dns.return_value = ["::1", "127.0.0.1"]
+        with patch.object(loop, "sock_connect", new=connect):
+            result = await asyncio.wait_for(self.download("/body"), timeout=0.5)
+        self.assertTrue(result.body)
+        self.assertEqual(attempted, ["::1", "127.0.0.1"])
+        self.dns.assert_awaited_once()
+        on_start.assert_awaited_once()
 
     async def test_signed_paths_and_query_strings_are_not_requoted_on_download_or_redirect(self):
         signed = "/signed%2Ddoc?a=%2F%26%3D%2B%23%3F"
