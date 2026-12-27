@@ -152,6 +152,28 @@ class AddressTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(public.ResponseTooLarge, "解压后"):
             await public._read_body(response, public.MAX_HTML_BYTES, False)
 
+    async def test_tiny_chunks_are_coalesced_without_reordering_or_large_join_tables(self):
+        async def chunks():
+            yield b"begin"
+            for _ in range(32_768):
+                yield b"x"
+            yield b"y" * 65536
+            yield b"end"
+
+        response = SimpleNamespace(headers={}, content_length=None, content=MagicMock())
+        response.content.iter_chunked.return_value = chunks()
+        measuring = not tracemalloc.is_tracing()
+        if measuring:
+            tracemalloc.start()
+        try:
+            data = await public._read_body(response, public.MAX_HTML_BYTES, False)
+            if measuring:
+                self.assertLess(tracemalloc.get_traced_memory()[1], 1024 * 1024)
+        finally:
+            if measuring:
+                tracemalloc.stop()
+        self.assertEqual(data, b"begin" + b"x" * 32_768 + b"y" * 65536 + b"end")
+
 
 class DownloadIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):

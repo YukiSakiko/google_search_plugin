@@ -211,6 +211,8 @@ async def _read_body(response: aiohttp.ClientResponse, max_bytes: int, image_onl
     if response.content_length is not None and response.content_length > max_bytes:
         raise PublicFetchError("下载内容过大")
     data: list[bytes] = []
+    fragments: list[bytes] = []
+    buffered = 0
     chunks = response.content.iter_chunked(65536)
     prefix = b""
     required = 12 if image_only else 0
@@ -223,9 +225,19 @@ async def _read_body(response: aiohttp.ClientResponse, max_bytes: int, image_onl
             if len(prefix) >= required:
                 _check_image(prefix)
                 required = 0
-        data.append(block)
+        # 极碎的响应会使最终 join 的临时指针表远大于正文。只为这些短块做小批合并。
+        if fragments or len(block) < 4096:
+            fragments.append(block)
+            buffered += len(block)
+            if buffered >= 16384 or len(fragments) >= 2048:
+                data.append(b"".join(fragments))
+                fragments.clear()
+                buffered = 0
+        else:
+            data.append(block)
     if required:
         _check_image(prefix)
+    data.extend(fragments)
     return data[0] if len(data) == 1 else b"".join(data)
 
 
