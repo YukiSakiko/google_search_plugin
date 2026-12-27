@@ -12,7 +12,7 @@ class KeenableEngine(JsonApiEngine):
 
     ALLOW_ANONYMOUS = True
     # Keenable 的组织级限额不能靠切换密钥解决。
-    KEY_STATUSES = frozenset({401})
+    SHARED_QUOTA_STATUSES = frozenset({402, 429})
     BASE_URL = "https://api.keenable.ai"
     SEARCH_ENDPOINT = "/v1/search"
     PUBLIC_ENDPOINT = "/v1/search/public"

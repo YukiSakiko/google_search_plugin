@@ -56,9 +56,9 @@ class ApiRequestTests(unittest.IsolatedAsyncioTestCase):
                 session.post.assert_called_once()
 
     async def test_transport_reuse_and_bounded_compressed_json(self) -> None:
-        data = {"value": "x" * 160000}
+        data = {"value": "x" * (3 * 1024 * 1024)}
         valid = response_context(raw=gzip.compress(json.dumps(data).encode()), headers={"Content-Encoding": "gzip"})
-        bomb = response_context(raw=gzip.compress(b"x" * (2 * 1024 * 1024 + 1)), headers={"Content-Encoding": "gzip"})
+        bomb = response_context(raw=gzip.compress(b"x" * (4 * 1024 * 1024 + 1)), headers={"Content-Encoding": "gzip"})
         _, session = session_context(valid, bomb)
         transport = MagicMock()
         transport.session.return_value = session
@@ -70,6 +70,26 @@ class ApiRequestTests(unittest.IsolatedAsyncioTestCase):
         session.close.assert_not_called()
         self.assertEqual(session.get.call_args.kwargs["proxy"], "http://proxy.example:80")
         self.assertFalse(session.get.call_args.kwargs["allow_redirects"])
+
+    async def test_four_failed_keys_are_skipped_and_exhaustion_does_not_shuffle_again(self) -> None:
+        keys = ["dead-1", "dead-2", "dead-3", "dead-4", "live"]
+        engine = JsonApiEngine({"api_keys": keys})
+        context, session = session_context(
+            *(response_context(status=401) for _ in range(4)),
+            response_context({"ok": 1}),
+            response_context({"ok": 2}),
+            response_context(status=403),
+        )
+        with patch("aiohttp.ClientSession", return_value=context), patch.object(
+            engine, "_iter_api_keys", return_value=keys
+        ) as shuffle:
+            for index in (1, 2):
+                self.assertEqual(await engine._request_json(_ENDPOINT, payload={}), {"ok": index})
+            self.assertIsNone(await engine._request_json(_ENDPOINT, payload={}))
+            self.assertIsNone(await engine._request_json(_ENDPOINT, payload={}))
+        self.assertEqual(shuffle.call_count, 3)
+        sent = [call.kwargs["headers"]["X-API-Key"] for call in session.post.call_args_list]
+        self.assertEqual(sent, [*keys, "live", "live"])
 
     async def test_one_deadline_covers_rotation_without_reset(self) -> None:
         started = asyncio.Event()

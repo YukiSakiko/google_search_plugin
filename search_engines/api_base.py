@@ -19,6 +19,8 @@ from ..core.urls import parse_http_url
 from ..core.workers import run_worker
 from .base import ApiKeyMixin, result_limit
 
+_MAX_JSON_BYTES = 4 * 1024 * 1024
+
 
 def as_text(value: Any) -> str:
     return value.strip() if isinstance(value, str) else ""
@@ -56,6 +58,7 @@ class JsonApiEngine(ApiKeyMixin):
     KEY_HEADER: str | None = "X-API-Key"
     KEY_PREFIX = ""
     KEY_STATUSES = frozenset({401, 402, 403, 429})
+    SHARED_QUOTA_STATUSES: frozenset[int] = frozenset()
 
     def __init__(self, config: dict[str, Any] | None = None) -> None:
         self.config = config or {}
@@ -64,7 +67,9 @@ class JsonApiEngine(ApiKeyMixin):
         self.TIMEOUT = timeout if math.isfinite(timeout) and timeout > 0 else 10.0
         self.max_results = max(1, int(self.config.get("max_results", 10)))
         self.proxy = self.config.get("proxy") or None
-        self._key_cooldowns: dict[str | None, float] = {}
+        self._key_cooldowns: dict[str, float] = {}
+        self._all_keys_retry_at = 0.0
+        self._quota_retry_at = 0.0
         self._logger = logging.getLogger(type(self).__module__)
 
     def _limit(self, requested: int, cap: int = 100) -> int:
@@ -77,15 +82,28 @@ class JsonApiEngine(ApiKeyMixin):
             raise ProviderUnavailable
 
     def _available_keys(self) -> list[str | None]:
+        now = time.monotonic()
+        if self._quota_retry_at > now or (self._key_cooldowns and self._all_keys_retry_at > now):
+            return []
         candidates: list[str | None] = list(self._iter_api_keys())
         if not candidates and self.ALLOW_ANONYMOUS and not self.has_api_keys():
             candidates = [None]
         if self._key_cooldowns:
-            now = time.monotonic()
             active = set(candidates)
             self._key_cooldowns = {k: t for k, t in self._key_cooldowns.items() if k in active and t > now}
             candidates = [k for k in candidates if k not in self._key_cooldowns]
         return candidates
+
+    def _cool_down(self, key: str | None, status: int, retry_after: str | None) -> bool:
+        """返回能否继续尝试其他密钥。公共接口及组织配额不随密钥变化。"""
+        until = time.monotonic() + _retry_delay(status, retry_after)
+        if key is None or status in self.SHARED_QUOTA_STATUSES:
+            self._quota_retry_at = max(self._quota_retry_at, until)
+            return False
+        self._key_cooldowns[key] = max(self._key_cooldowns.get(key, 0), until)
+        if len(self._key_cooldowns) == len(self.api_keys):
+            self._all_keys_retry_at = min(self._key_cooldowns.values())
+        return True
 
     async def _request_json(
         self,
@@ -114,7 +132,10 @@ class JsonApiEngine(ApiKeyMixin):
                 async with scope as session:
                     for key in keys:
                         # 另一并发请求可能刚刚标记了下一把密钥。
-                        if self._key_cooldowns.get(key, 0) > time.monotonic():
+                        now = time.monotonic()
+                        if self._quota_retry_at > now:
+                            return None
+                        if key and self._key_cooldowns.get(key, 0) > now:
                             continue
                         request_headers = {"Accept": "application/json", **(headers or {})}
                         body = payload
@@ -138,13 +159,13 @@ class JsonApiEngine(ApiKeyMixin):
                             if not 200 <= status < 300:
                                 self._logger.warning("%s 请求失败，HTTP %d", type(self).__name__, status)
                                 if status in self.KEY_STATUSES:
-                                    delay = _retry_delay(status, response.headers.get("Retry-After"))
-                                    self._key_cooldowns[key] = time.monotonic() + delay
-                                    continue
+                                    if self._cool_down(key, status, response.headers.get("Retry-After")):
+                                        continue
+                                    return None
                                 if status >= 500 and self.config.get("_raise_api_errors"):
                                     raise ProviderUnavailable
                                 return None
-                            raw = await read_limited(response)
+                            raw = await read_limited(response, _MAX_JSON_BYTES)
                         break
                     else:
                         return None

@@ -95,13 +95,37 @@ class KeenableEngineTests(unittest.IsolatedAsyncioTestCase):
             "unusable results": response_context({"results": [{"url": ""}]}),
             "transport error": OSError("connection failed"),
         }
-        engine = KeenableEngine({"api_keys": ["first", "second"]})
         for name, response in cases.items():
             with self.subTest(case=name):
+                engine = KeenableEngine({"api_keys": ["first", "second"]})
                 context, session = session_context(response, response_context(ROWS))
                 with patch("aiohttp.ClientSession", return_value=context):
                     self.assertEqual(await engine.search("q", 3), [])
                 session.post.assert_called_once()
+
+    async def test_organization_quota_cools_down_all_credentials_but_forbidden_rotates(self) -> None:
+        for status, duration in ((402, 600), (429, 19)):
+            engine = KeenableEngine({"api_keys": ["first", "second"]})
+            context, session = session_context(
+                response_context(status=status, headers={"Retry-After": "19"}),
+                response_context(status=403),
+                response_context(ROWS),
+            )
+            with (
+                self.subTest(status=status),
+                patch("aiohttp.ClientSession", return_value=context),
+                patch("plugins.google_search_plugin.search_engines.api_base.time") as clock,
+            ):
+                clock.monotonic.return_value = 1
+                self.assertEqual(await engine.search("first", 1), [])
+                clock.monotonic.return_value = duration
+                self.assertEqual(await engine.search("second", 1), [])
+                session.post.assert_called_once()
+                clock.monotonic.return_value = duration + 1
+                self.assertEqual(len(await engine.search("third", 1)), 1)
+                self.assertEqual(session.post.call_count, 3)
+                attempts = [call.kwargs["headers"]["X-API-Key"] for call in session.post.call_args_list[1:]]
+                self.assertCountEqual(attempts, ["first", "second"])
 
     async def test_key_rotation_shares_one_deadline(self) -> None:
         stalled = response_context()
