@@ -1,4 +1,4 @@
-"""Google Lens 使用的浏览器资源管理和专用资料目录。"""
+"""识图浏览器的资源管理和 Google Lens 专用资料目录。"""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypeVar
+from urllib.parse import unquote, urlsplit
 
 logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
@@ -89,6 +90,20 @@ def candidate_channels(channel: str) -> list[str | None]:
     if channel in {"chrome", "msedge"}:
         return [channel, None]
     return ["chrome", "msedge", None]
+
+
+def browser_proxy(proxy: str) -> dict[str, str]:
+    """Playwright 要求将代理认证信息与服务器地址分开。"""
+    parsed = urlsplit(proxy.strip())
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.path not in {"", "/"}:
+        raise ValueError("请填写有效的 HTTP 或 HTTPS 代理地址")
+    host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+    port = f":{parsed.port}" if parsed.port else ""
+    result = {"server": f"{parsed.scheme}://{host}{port}"}
+    if parsed.username is not None:
+        result["username"] = unquote(parsed.username)
+        result["password"] = unquote(parsed.password or "")
+    return result
 
 
 def missing_browser(exc: Exception) -> bool:
@@ -184,7 +199,7 @@ async def launch_session(
         for channel in channels:
             launch: dict[str, Any] = {"headless": headless, "args": LAUNCH_ARGS, "timeout": 12000}
             if proxy:
-                launch["proxy"] = {"server": proxy}
+                launch["proxy"] = browser_proxy(proxy)
             if channel:
                 launch["channel"] = channel
 

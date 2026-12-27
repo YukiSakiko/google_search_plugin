@@ -29,6 +29,7 @@ bootstrap_plugin()
 
 from plugins.google_search_plugin.search_engines.reverse_image.browser_runtime import (
     LAUNCH_ARGS,
+    browser_proxy,
     candidate_channels,
     default_profile_path,
     missing_browser,
@@ -103,7 +104,7 @@ def main() -> int:
                 "args": LAUNCH_ARGS,
             }
             if proxy:
-                kwargs["proxy"] = {"server": proxy}
+                kwargs["proxy"] = browser_proxy(proxy)
             if ch:
                 kwargs["channel"] = ch
             try:

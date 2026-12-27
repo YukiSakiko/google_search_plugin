@@ -9,11 +9,21 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from plugins.google_search_plugin.search_engines.reverse_image.google_lens import GoogleLensReverseEngine
+from plugins.google_search_plugin.search_engines.reverse_image.browser_runtime import browser_proxy
 
 _PNG = b"\x89PNG\r\n\x1a\n" + bytes(32)
 
 
 class LensLifecycleTests(unittest.IsolatedAsyncioTestCase):
+    def test_proxy_credentials_are_separate_from_the_server(self) -> None:
+        self.assertEqual(
+            browser_proxy("https://test%40mail:pa%2Fss@[::1]:7890/"),
+            {"server": "https://[::1]:7890", "username": "test@mail", "password": "pa/ss"},
+        )
+        self.assertEqual(browser_proxy("http://proxy.example"), {"server": "http://proxy.example"})
+        with self.assertRaises(ValueError):
+            browser_proxy("http:///missing")
+
     async def test_only_new_managed_default_can_be_removed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
