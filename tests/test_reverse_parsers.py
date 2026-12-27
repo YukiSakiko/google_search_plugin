@@ -15,6 +15,14 @@ def state(**kwargs):
 
 
 class ReverseParserTests(unittest.TestCase):
+    def test_yandex_ignores_embedded_state_text_in_scripts_and_comments_after_long_navigation(self):
+        prefix = "<nav>Navigation</nav>" * 500
+        fake = state(cbirSites={"sites": [{"url": "https://example.org/invalid"}]})
+        real = state(cbirSites={"sites": [{"url": "https://example.org/real"}]})
+        for ignored in (f"<script>const fake = `{fake}`</script>", f"<!-- {fake} -->"):
+            result, _ = YandexVisualEngine.parse_sites_html(prefix + ignored + real)
+            self.assertEqual([item.url for item in result], ["https://example.org/real"])
+
     def test_invalid_addresses_are_closed_and_signed_queries_preserved(self):
         for url in ("https://[::1/bad", "https://example.org:0", "http://user:pw@host/", "https://host/a\nb"):
             self.assertEqual(normalize_match_url(url), "")

@@ -12,10 +12,12 @@ import aiohttp
 from ...core.http import session_scope
 from ...core.urls import parse_http_url
 from ...core.workers import run_worker
+from ..html_base import result_section
 from .base import MatchCollector, ReverseImageMatch, ReverseImageOutput, detect_image_mime_and_ext, json_attributes
 from .http_base import ChallengeError, HttpReverseImageEngine, ProviderError
 
 _YANDEX_SEARCH_URL = "https://yandex.com/images/search"
+_STATE_START = re.compile(r"""<(?:div|section)\b[^<>]{0,1024}?\sdata-state\s*=""", re.IGNORECASE | re.ASCII)
 _UPLOAD_REQUEST_SPEC = json.dumps({"blocks": [{"block": "b-page_type_search-by-image__link"}]})
 
 # 过滤 Yandex 常见的低质成人/SEO 采集垃圾站（保留正常图站与社区）
@@ -78,7 +80,8 @@ class YandexVisualEngine(HttpReverseImageEngine):
         tags: list[str] = []
         fields = ("cbirSites", "cbirTags", "cbirSimilar")
 
-        for state in json_attributes(html_text, "data-state", fields):
+        section = result_section(html_text, _STATE_START, "data-state", *fields)
+        for state in json_attributes(section, "data-state", fields):
             initial = state.get("initialState")
             if not isinstance(initial, dict):
                 continue

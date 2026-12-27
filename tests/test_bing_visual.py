@@ -43,10 +43,15 @@ def response(status=200, location="", body=""):
 class BingVisualTests(unittest.IsolatedAsyncioTestCase):
     def test_script_comment_and_unrelated_cards_are_never_result_panels(self):
         fake = '<section id="mmwebvsi">' + _UNRELATED + "</section>"
-        document = f"<script>var html = `{fake}`</script><!-- {fake} -->" + _UNRELATED
+        prefix = "<nav>Navigation</nav>" * 500
+        document = prefix + f"<script>var html = `{fake}`</script><!-- {fake} -->" + _UNRELATED
         self.assertEqual(BingVisualEngine.parse_sbi_html(document, 8, legacy=False), [])
+        embedded = prefix + """<div title='<div id="mmwebvsi">'>""" + _UNRELATED + "</div>"
+        self.assertEqual(BingVisualEngine.parse_sbi_html(embedded, 8, legacy=False), [])
         with self.assertRaises(bing.ChallengeError):
-            BingVisualEngine.parse_sbi_html('<h1>Verify <span>you are human</span></h1>' + fake)
+            BingVisualEngine.parse_sbi_html('<h1>Verify <span>you are human</span></h1>' + prefix + fake)
+        with self.assertRaises(bing.ChallengeError):
+            BingVisualEngine.parse_sbi_html('<div id="b_captcha"></div>' + prefix + fake)
 
     def engine(self, *responses):
         engine = BingVisualEngine(language="zh-CN")

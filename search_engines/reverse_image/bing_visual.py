@@ -12,7 +12,7 @@ from lxml import etree
 from ...core.http import ResponseTooLarge
 from ...core.urls import normalize_url, parse_bing_redirect
 from ...core.workers import run_worker
-from ..html_base import css_class
+from ..html_base import css_class, result_section
 from .base import MatchCollector, ReverseImageMatch, ReverseImageOutput, json_attributes
 from .http_base import ChallengeError, HttpReverseImageEngine, ProviderError, check_status
 
@@ -23,6 +23,8 @@ _BING_SBI_URL = "https://www.bing.com/images/search"
 _MAX_PAGE_BYTES = 4 * 1024 * 1024
 _CHALLENGE = re.compile(r"one last step|verify (?:you are|you're) human|请验证您是人类|验证码", re.IGNORECASE)
 _CHALLENGE_IDS = etree.XPath("id('captcha-form challenge-form b_captcha')")
+_PANEL_START = re.compile(r"""<(?:div|section)\b[^<>]{0,1024}?\sid\s*=\s*["']mmwebvsi["']""", re.IGNORECASE | re.ASCII)
+_HEADING = re.compile(r"<(?:h1|title)\b", re.IGNORECASE | re.ASCII)
 _PANEL = etree.XPath("id('mmwebvsi')")
 _PANELS = etree.XPath(f"//*[@id='mmwebvsi'] | //*[@class][{css_class('acfMmWebVsi')}]")
 _CARDS = etree.XPath(f".//*[{css_class('iacfmit')}]")
@@ -81,6 +83,12 @@ class BingVisualEngine(HttpReverseImageEngine):
         """读取识图面板的来源卡片，兼容旧版 SBI 页面 m 属性中的 JSON。"""
         if max_results < 1 or html_text.count("<") > 120_000:
             return []
+        section = result_section(
+            html_text, _PANEL_START, "mmwebvsi", "acfMmWebVsi", "captcha-form", "challenge-form", "b_captcha",
+        )
+        # 验证码可能只在标题或页头出现，不能跳过这类前缀。
+        if section is not html_text and not _HEADING.search(html_text, 0, len(html_text) - len(section)):
+            html_text = section
         root = etree.HTML(html_text, parser=etree.HTMLParser(no_network=True, remove_comments=True))
         if root is None:
             return []
