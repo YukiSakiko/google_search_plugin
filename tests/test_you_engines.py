@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from unittest.mock import patch
 import asyncio
 import json
 import unittest
-from unittest.mock import patch
 
+from plugins.google_search_plugin.core.urls import is_http_url
 from plugins.google_search_plugin.search_engines.you import (
     YouContentsClient,
     YouImagesEngine,
@@ -21,6 +22,18 @@ _B = "https://example.com/b"
 
 
 class YouApiTests(unittest.IsolatedAsyncioTestCase):
+    async def test_contents_validates_each_unique_string_once_and_stops_at_the_first_complete_batch(self):
+        rows = [{"url": _A, "markdown": ""}, {"url": _A, "markdown": "first"}, {"url": _A, "markdown": "last"}]
+        context, session = session_context(response_context(rows))
+        with (
+            patch("aiohttp.ClientSession", return_value=context),
+            patch("plugins.google_search_plugin.search_engines.you.is_http_url", wraps=is_http_url) as validate,
+        ):
+            content = await YouContentsClient(_CONFIG).fetch_contents([_A, _A, None, "bad", "bad", [], _A])
+        self.assertEqual(content, {_A: "first"})
+        self.assertEqual(validate.call_count, 2)
+        self.assertEqual(session.post.call_args.kwargs["json"]["urls"], [_A])
+
     async def test_search_livecrawl_metadata_and_plain_text_json(self) -> None:
         web = [
             None,

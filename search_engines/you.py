@@ -104,7 +104,8 @@ class YouContentsClient(JsonApiEngine):
     async def fetch_contents(self, urls: list[str]) -> dict[str, str]:
         if not urls or not self._available_keys():
             return {}
-        unique = list(dict.fromkeys(url for url in urls if is_http_url(url)))
+        candidates = dict.fromkeys(url for url in urls if isinstance(url, str))
+        unique = [url for url in candidates if is_http_url(url)]
         if not unique:
             return {}
         output: dict[str, str] = {}
@@ -120,12 +121,16 @@ class YouContentsClient(JsonApiEngine):
                         payload={"urls": batch, "format": self.format},
                         batch_session=session,
                     )
+                remaining = set(batch)
                 for item in as_rows(data):
                     if not isinstance(item, dict):
                         continue
                     url = as_text(item.get("url"))
-                    if url in batch and (content := _pick_contents(item, self.format)):
+                    if url in remaining and (content := _pick_contents(item, self.format)):
                         output[url] = content
+                        remaining.remove(url)
+                        if not remaining:
+                            break
 
         # 每轮最多三个工作协程，共用一次会话和整个批次的截止时间。超时仍保留已完成的网页。
         try:
