@@ -38,6 +38,7 @@ _SEARCH_BUDGET = 28
 _DOWNLOAD_BUDGET = 12
 _HEDGE_DELAY = 2.0
 _STALL_DELAY = 0.35
+_REPLACEMENT_DELAY = 1.5
 
 
 class ImageSearchOutcome(NamedTuple):
@@ -228,18 +229,21 @@ class ImageSearchPipeline:
 
     async def _race(self, candidates: list[str]) -> tuple[str, str, str] | None:
         remaining = deque(candidates)
+        delay = _STALL_DELAY
         active: list[asyncio.Task[tuple[str, str, str] | None]] = []
         try:
             while active or remaining:
                 while remaining and len(active) < 3:
                     active.append(asyncio.create_task(self._download(remaining.popleft())))
                 done, _ = await asyncio.wait(
-                    active, timeout=_STALL_DELAY if remaining else None, return_when=asyncio.FIRST_COMPLETED,
+                    active, timeout=delay if remaining else None, return_when=asyncio.FIRST_COMPLETED,
                 )
                 if not done:
                     # 只有有空余配额时才轮换第三路。前两路保留完整的单图时限。
                     if self._downloads.locked():
                         continue
+                    # 只快速换掉第一条阻塞的链接，给后续候选留出跨站建连和传输时间。
+                    delay = _REPLACEMENT_DELAY
                     stalled = active.pop()
                     stalled.cancel()
                     await asyncio.gather(stalled, return_exceptions=True)

@@ -186,7 +186,28 @@ class ImageSearchTests(unittest.IsolatedAsyncioTestCase):
         ):
             result = await asyncio.wait_for(pipeline.find_unique_image("cat"), 1)
         self.assertEqual(result.url, "https://example.org/slow-valid")
-        self.assertEqual((peak, active, get.await_count), (3, 0, 5))
+        self.assertEqual((peak, active, get.await_count), (3, 0, 4))
+
+    async def test_replacement_has_time_to_finish_a_normal_download(self):
+        pipeline = self.build(bing=engine("a", "b", "c", "winner", "last"))
+
+        async def download(url, **kwargs):
+            if url.endswith("winner"):
+                await asyncio.sleep(0.12)
+                return IMAGE
+            if url.endswith("last"):
+                raise ValueError("not an image")
+            await asyncio.Future()
+
+        with (
+            patch.object(media.random, "shuffle"),
+            patch.object(media, "_STALL_DELAY", 0.02),
+            patch.object(media, "fetch_public_resource", side_effect=download) as get,
+        ):
+            outcome = await asyncio.wait_for(pipeline.find_unique_image("cat"), 1)
+        self.assertEqual(outcome.url, "https://example.org/winner")
+        self.assertEqual(get.await_count, 4)
+        self.assertFalse(pipeline._inflight_urls)
 
     async def test_all_engines_share_download_limit_and_reserve_a_fallback_slot(self):
         pipeline = self.build(bing=engine(*(str(n) for n in range(10))), sogou=engine("ok"))
