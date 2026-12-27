@@ -14,6 +14,8 @@ logger = logging.getLogger(__name__)
 _META_CHARSET = re.compile(rb"""<meta\b[^>]{0,1024}?\bcharset\s*=\s*['"]?\s*([a-z0-9._-]+)""", re.IGNORECASE)
 _XML_DECLARATION = re.compile(r"^\s*<\?xml\b[^>]*\?>", re.IGNORECASE)
 _NOISE = ("script", "style", "noscript", "nav", "header", "footer", "aside", "iframe", "template", "svg")
+_ARTICLE_BLOCKS = {"p", "h1", "h2", "h3", "h4", "h5", "h6"}
+_INLINE_TAGS = {"a", "b", "em", "i", "mark", "s", "small", "span", "strong", "sub", "sup", "u"}
 _CHARSETS = re.compile(
     r"(?:utf-8(?:-sig)?|utf-16(?:-be|-le)?|utf-32(?:-be|-le)?|gb18030|big5(?:hkscs)?|shift_jis|"
     r"euc_jp|euc_kr|iso2022_jp|iso8859-\d+|cp\d+|koi8-[ru]|ascii)"
@@ -104,6 +106,37 @@ def extract_fragment(text: str, max_length: int) -> str:
     return _text(tree, max_length)
 
 
+def _simple_article(body: lxml_html.HtmlElement, limit: int) -> str | None:
+    """只有独占页面的标题、段落文章才能直接读取。混排、表格和列表留给正文提取器。"""
+    node = body
+    while node.tag in {"body", "div", "main", "section"} and len(node) == 1:
+        if (node.text or "").strip() or (node[0].tail or "").strip():
+            return None
+        node = node[0]
+    if node.tag != "article" or (node.text or "").strip():
+        return None
+    parts = []
+    paragraphs = length = 0
+    for child in node:
+        if child.tag not in _ARTICLE_BLOCKS or (child.tail or "").strip():
+            return None
+        if len(child) and any(n.tag not in _INLINE_TAGS for n in child.iterdescendants()):
+            return None
+        # 即使文本预算耗尽，也要确认后续没有表格、列表或其他混排内容。
+        if limit > 0 and length > limit and paragraphs >= 2:
+            continue
+        line = " ".join(child.text_content().split())
+        if not line:
+            continue
+        parts.append(line)
+        paragraphs += child.tag == "p"
+        length += len(line) + 1
+    if paragraphs < 2:
+        return None
+    article = "\n".join(parts)
+    return article[:limit] if limit > 0 else article
+
+
 def extract_article(
     raw: bytes, http_charset: str | None, url: str, max_length: int, content_type: str = "text/html"
 ) -> str | None:
@@ -114,7 +147,15 @@ def extract_article(
     tree = parse_html(text)
     if tree is None:
         return None
+    # article 自身的 header 通常包含标题，清除站点页眉前先保留其子节点。
+    for header in tree.xpath("descendant-or-self::article/header"):
+        header.drop_tag()
     etree.strip_elements(tree, *_NOISE, with_tail=False)
+    body = tree.find("body")
+    if body is None:
+        body = tree
+    if article := _simple_article(body, max_length):
+        return article
     if len(text) > 200:
         try:
             extracted = _article_extractor()(
@@ -130,5 +171,4 @@ def extract_article(
             if extracted and len(extracted.strip()) > 80:
                 cleaned = extracted.strip()
                 return cleaned[:max_length] if max_length > 0 else cleaned
-    body = tree.find("body")
-    return _text(body if body is not None else tree, max_length) or None
+    return _text(body, max_length) or None

@@ -32,6 +32,46 @@ class HtmlDecodingTests(unittest.TestCase):
 
 
 class ArticleTests(unittest.TestCase):
+    def test_simple_semantic_article_uses_only_declared_paragraphs(self):
+        source = (
+            "<body><nav>navigation</nav><main><article><h1>标题</h1>"
+            "<p>前<strong>强调</strong>后</p><p>Python <em>event</em> loop</p>"
+            f"<p>{'段落内容' * 200}</p></article></main></body>"
+        ).encode()
+        with patch.object(html, "_article_extractor", side_effect=AssertionError("unnecessary article extraction")):
+            expected = "标题\n前强调后\nPython event loop\n" + "段落内容" * 200
+            for limit in (0, 1, 200, len(expected)):
+                with self.subTest(limit=limit):
+                    self.assertEqual(
+                        html.extract_article(source, None, "", limit), expected[:limit] if limit else expected
+                    )
+
+    def test_article_header_is_not_site_navigation_and_breaks_do_not_merge_words(self):
+        source = (
+            "<body><header>站点导航</header><article><header><h1>文章标题</h1></header>"
+            "<p>first<br>second</p><p>尾段</p></article></body>"
+        ).encode()
+        self.assertEqual(html.extract_article(source, None, "", 3000), "文章标题\nfirst\nsecond\n尾段")
+
+    def test_complex_or_nonexclusive_article_still_uses_extractor(self):
+        plain = "<article><p>第一段</p><p>第二段</p></article>"
+        for source in (
+            plain + plain,
+            plain + "<p>其他正文</p>",
+            "<article><table><tr><td>表格</td></tr></table></article>",
+            "<article><p>" + "开头" * 30 + "</p><p>第二段</p><table><tr><td>表格</td></tr></table></article>",
+            "<article><p>第一段<br>第二行</p><p>第二段</p></article>",
+            "<article><p>第一段</p>不应遗漏<p>第二段</p></article>",
+            "<main>不应遗漏" + plain + "</main>",
+            "<section>" + plain + "不应遗漏</section>",
+            "<article><p>只有一个段落</p><p>   </p></article>",
+        ):
+            raw = ("<body><script>" + "x" * 200 + "</script>" + source + "</body>").encode()
+            with self.subTest(source=source), patch.object(html, "_article_extractor") as extract:
+                extract.return_value.return_value = "提取到的正文" * 50
+                self.assertEqual(html.extract_article(raw, None, "", 20), ("提取到的正文" * 50)[:20])
+                extract.assert_called_once()
+
     def test_script_only_empty_and_plaintext(self):
         for source in (b"", b"  ", b"<script>alert('private')</script>", b'<?xml version="1.0"?>'):
             self.assertIsNone(html.extract_article(source, None, "", 3000))
