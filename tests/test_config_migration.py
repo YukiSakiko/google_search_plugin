@@ -15,6 +15,11 @@ class ConfigMigrationTests(unittest.TestCase):
         snapshot = engines.model_copy(deep=True, update={"anysearch_params": '{"n":3}'})
         self.assertEqual(snapshot.anysearch_params_dict, {"n": 3})
         self.assertEqual(engines.anysearch_params_dict, {"n": 2})
+        for invalid in ("[]", "malformed", "null"):
+            with self.assertRaises(ValueError):
+                engines.anysearch_params = invalid
+            self.assertEqual(engines.anysearch_params, '{"n":2}')
+            self.assertEqual(engines.anysearch_params_dict, {"n": 2})
         engines.anysearch_params = ""
         self.assertEqual(engines.anysearch_params_dict, {})
         self.assertNotIn("_parsed_params", engines.model_dump())

@@ -401,7 +401,13 @@ class EnginesSection(PluginConfigBase):
     @model_validator(mode="after")
     def validate_anysearch_params(self) -> "EnginesSection":
         if self.anysearch_params:
-            _ = self.anysearch_params_dict
+            try:
+                _ = self.anysearch_params_dict
+            except ValueError:
+                # Pydantic 的赋值校验先替换字段再执行模型校验；失败时保留上一次合法值。
+                previous = self._parsed_params
+                object.__setattr__(self, "anysearch_params", previous[0] if previous else "")
+                raise
         else:
             self._parsed_params = None
         return self
