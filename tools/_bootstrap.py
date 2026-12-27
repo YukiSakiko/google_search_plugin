@@ -14,8 +14,8 @@ def _namespace(name: str, path: Path) -> None:
     sys.modules[name] = module_from_spec(spec)
 
 
-def bootstrap_plugin() -> None:
-    root = Path(__file__).resolve().parents[1]
+def bootstrap_plugin(root: Path | None = None) -> None:
+    root = root.resolve() if root is not None else Path(__file__).resolve().parents[1]
     host = root.parent.parent
     if root.parent.name == "plugins" and (host / "src" / "plugin_runtime").is_dir():
         if str(host) not in sys.path:
