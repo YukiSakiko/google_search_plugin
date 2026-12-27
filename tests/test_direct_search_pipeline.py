@@ -163,6 +163,47 @@ class DirectSearchPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await pipeline.run("two"), "Model-generated summary")
         llm.generate.assert_awaited_once()
 
+    async def test_direct_answers_and_degraded_sources_share_the_total_budget(self):
+        rows = [_result("标题" + "a" * 5000, url=f"https://example.org/{i}") for i in range(10)]
+        for name in ("tavily", "deepseek", "bing"):
+            summary = _result("Summary", url="", rank=-1, content="服务商答案")
+            pipeline, _, _, llm = _pipeline(name, rows if name == "bing" else [summary, *rows])
+            self.addAsyncCleanup(pipeline.aclose)
+            pipeline._backend.prefer_tavily_answer = True
+            llm.generate.return_value = ""
+            for size in (1, 5, 20, 24_000, 0):
+                with self.subTest(engine=name, size=size):
+                    pipeline._backend.max_total_direct_chars = size
+                    text = await pipeline.run(str(size))
+                    self.assertTrue(text)
+                    if size:
+                        self.assertLessEqual(len(text), size)
+                    count = 10 if name == "bing" else 8
+                    if size:
+                        count = 4 if size == 24_000 else 0
+                    self.assertEqual(text.count("https://"), count)
+                    for row in rows[:count]:
+                        self.assertIn(row.title, text)
+                        self.assertIn(row.url, text)
+                    if name != "bing":
+                        self.assertEqual("【参考来源】" in text, count > 0)
+                        if not size or size >= 5:
+                            self.assertTrue(text.startswith("服务商答案"))
+
+    async def test_inline_budget_counts_markdown_escapes_and_never_splits_source_links(self):
+        summary = _result("Summary", url="", rank=-1, content="Answer")
+        small = _result("A [B]", url="https://example.org/small")
+        large = _result("x" * 200, url="https://example.org/long")
+        pipeline, _, _, _ = _pipeline("deepseek", [summary, large, small])
+        self.addAsyncCleanup(pipeline.aclose)
+        exact = "Answer\n\n【参考来源】：\n1. [A \\[B\\]](https://example.org/small)"
+        pipeline._backend.max_total_direct_chars = len(exact)
+        self.assertEqual(await pipeline.run("fits"), exact)
+        pipeline._backend.max_total_direct_chars -= 1
+        self.assertEqual(await pipeline.run("too long"), "Answer")
+        pipeline._backend.max_total_direct_chars = 5
+        self.assertEqual(await pipeline.run("truncate"), "An...")
+
     async def test_delayed_session_close_does_not_mix_concurrent_tavily_answers(self) -> None:
         backend = SearchBackendSection(engine_order=["tavily"])
         chain = EngineChain(EnginesSection(tavily_enabled=True, tavily_api_keys=["test-token"]), backend)

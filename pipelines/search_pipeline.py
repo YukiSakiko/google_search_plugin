@@ -8,7 +8,6 @@ LLM 查询重写。工具调用结果由 host 的 maisaka.reasoning_engine 自�
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from itertools import islice
 from typing import TYPE_CHECKING, NamedTuple
 import logging
 import sys
@@ -38,8 +37,38 @@ def _source_link(index: int, result: SearchResult) -> str:
     return f"{index}. [{title}]({result.url})"
 
 
+def _format_sources(results: list[SearchResult], max_total_chars: int, *, answer: str = "") -> str:
+    """优先保留服务商答案，在剩余字数内追加完整来源。没有答案时仅列出可访问的来源。"""
+    if max_total_chars > 0 and len(answer) > max_total_chars:
+        return answer[: max_total_chars - 3] + "..." if max_total_chars > 3 else answer[:max_total_chars]
+    heading = "\n\n【参考来源】：\n" if answer else "已找到相关结果，但总结服务暂时不可用，可手动查看：\n\n"
+    remaining = max_total_chars - len(answer) - len(heading) if max_total_chars > 0 else None
+    links: list[str] = []
+    for row in results:
+        if remaining is not None and len(row.title) + len(row.url) > remaining:
+            continue
+        if not is_http_url(row.url) or (not answer and not row.title):
+            continue
+        line = _source_link(len(links) + 1, row) if answer else f"- {row.title}: {row.url}"
+        if remaining is not None:
+            if len(line) > remaining:
+                continue
+            remaining -= len(line) + 1
+        links.append(line)
+        if answer and len(links) == 8:
+            break
+    if links:
+        return answer + heading + "\n".join(links)
+    if answer:
+        return answer
+    message = "搜索服务暂时不可用，请稍后再试。"
+    return message[:max_total_chars] if max_total_chars > 0 else message
+
+
 def _format_direct_results(
-    results: list[SearchResult], max_content_length: int | None = None, max_total_chars: int = 24_000,
+    results: list[SearchResult],
+    max_content_length: int | None = None,
+    max_total_chars: int = 24_000,
 ) -> str:
     """按排名优先保留完整条目。仅当首条本身超出总预算时才截短首条。"""
     sections: list[str] = []
@@ -136,12 +165,9 @@ class SearchPipeline:
             last_engine == "tavily" and self._backend.prefer_tavily_answer
         )
         if direct and response.inline_answer and response.inline_answer.strip():
-            answer = response.inline_answer.strip()
-            sources = (r for r in results if is_http_url(r.url))
-            external_links = [_source_link(idx, r) for idx, r in enumerate(islice(sources, 8), start=1)]
-            if external_links:
-                answer += "\n\n【参考来源】：\n" + "\n".join(external_links)
-            return _Answer(answer)
+            return _Answer(
+                _format_sources(results, self._backend.max_total_direct_chars, answer=response.inline_answer.strip())
+            )
 
         if last_engine != "tavily" and self._backend.fetch_content:
             # 只为前五个来源补正文，保留 You 已提供的 livecrawl 内容和原始排名。
@@ -167,7 +193,4 @@ class SearchPipeline:
             return _Answer(final_answer.strip())
 
         # 抓取的正文可能含个人信息，降级时只展示搜索引擎返回的来源。
-        links = "\n".join(f"- {r.title}: {r.url}" for r in results if r.title and is_http_url(r.url))
-        if links:
-            return _Answer(f"已找到相关结果，但总结服务暂时不可用，可手动查看：\n\n{links}", cacheable=False)
-        return _Answer("搜索服务暂时不可用，请稍后再试。", cacheable=False)
+        return _Answer(_format_sources(results, self._backend.max_total_direct_chars), cacheable=False)
