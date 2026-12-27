@@ -39,7 +39,7 @@ class ImageSearchTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len({result[2] for result in results}), 3)
             self.assertTrue(all(result[0] == "ok" and result[3] == "image/png" for result in results))
             self.assertTrue(all(call.kwargs["image_only"] for call in fetch.await_args_list))
-            self.assertEqual((await pipeline.find_unique_image_b64("cat"))[0], "no_unique")
+            self.assertEqual((await pipeline.find_unique_image("cat")).status, "no_unique")
         bing.search_images.assert_awaited_once()
 
     async def test_slow_candidates_do_not_block_the_next_one_and_are_cancelled(self):
@@ -48,6 +48,7 @@ class ImageSearchTests(unittest.IsolatedAsyncioTestCase):
 
         async def get(url, **kwargs):
             if url.endswith("winner"):
+                await asyncio.sleep(0.1)
                 return IMAGE
             try:
                 await asyncio.Future()
@@ -55,7 +56,7 @@ class ImageSearchTests(unittest.IsolatedAsyncioTestCase):
                 cancelled.add(url)
 
         with patch.object(media.random, "shuffle"), patch.object(media, "fetch_public_resource", side_effect=get):
-            status, data, url, mime = await asyncio.wait_for(pipeline.find_unique_image_media("cat"), 2)
+            status, data, url, mime = await asyncio.wait_for(pipeline.find_unique_image_media("cat"), 1)
         self.assertEqual((status, url, mime), ("ok", "https://example.org/winner", "image/png"))
         self.assertEqual(base64.b64decode(data), PNG)
         self.assertEqual(len(cancelled), 3)
@@ -69,10 +70,10 @@ class ImageSearchTests(unittest.IsolatedAsyncioTestCase):
             return IMAGE
 
         with patch.object(media, "fetch_public_resource", side_effect=get):
-            self.assertEqual((await pipeline.find_unique_image_media("cat"))[2], "https://example.org/a")
-            self.assertEqual(pipeline.last_engine, "sogou")
-            self.assertEqual((await pipeline.find_unique_image_media("cat"))[2], "https://example.org/b")
-            self.assertEqual(pipeline.last_engine, "duckduckgo")
+            first = await pipeline.find_unique_image("cat")
+            second = await pipeline.find_unique_image("cat")
+            self.assertEqual((first.url, first.engine), ("https://example.org/a", "sogou"))
+            self.assertEqual((second.url, second.engine), ("https://example.org/b", "duckduckgo"))
 
     async def test_small_web_result_count_still_leaves_alternative_images(self):
         bing = engine("bad1", "bad2", "bad3", "usable")
@@ -133,7 +134,104 @@ class ImageSearchTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await pipeline.find_unique_image_media("cat"))[0], "all_failed")
         self.assertEqual(bing.search_images.await_count, 2)
         self.assertFalse(pipeline._image_history)
-        self.assertFalse(pipeline._query_locks)
+        self.assertFalse(pipeline._inflight_urls)
+
+    async def test_two_calls_with_two_urls_download_concurrently_and_reserve_distinct_links(self):
+        pipeline = self.build(bing=engine("a", "b"))
+        entered = set()
+        running = asyncio.Event()
+
+        async def download(url, **kwargs):
+            entered.add(url)
+            if len(entered) == 2:
+                running.set()
+            await asyncio.wait_for(running.wait(), 1)
+            return IMAGE
+
+        with patch.object(media, "fetch_public_resource", side_effect=download) as get:
+            outcomes = await asyncio.gather(*(pipeline.find_unique_image("cat") for _ in range(2)))
+        self.assertEqual(get.await_count, 2)
+        self.assertEqual({outcome.url for outcome in outcomes}, entered)
+        self.assertEqual(len(entered), 2)
+        self.assertFalse(pipeline._inflight_urls)
+
+    async def test_stalled_batch_keeps_two_slower_valid_candidates_and_respects_three_slots(self):
+        pipeline = self.build(bing=engine("slow-valid", "slow", "third", "fourth", "fifth"))
+        pipeline._backend.user_agents = ["fixture-agent"]
+        active = peak = 0
+
+        async def download(url, **kwargs):
+            nonlocal active, peak
+            self.assertEqual(kwargs["user_agent"], "fixture-agent")
+            active += 1
+            peak = max(active, peak)
+            try:
+                if url.endswith("slow-valid"):
+                    await asyncio.sleep(0.15)
+                    return IMAGE
+                await asyncio.Future()
+            finally:
+                active -= 1
+
+        with (
+            patch.object(media.random, "shuffle"),
+            patch.object(media, "_STALL_DELAY", 0.02),
+            patch.object(media, "fetch_public_resource", side_effect=download) as get,
+        ):
+            result = await asyncio.wait_for(pipeline.find_unique_image("cat"), 1)
+        self.assertEqual(result.url, "https://example.org/slow-valid")
+        self.assertEqual((peak, active, get.await_count), (3, 0, 5))
+
+    async def test_all_engines_share_download_limit_and_reserve_a_fallback_slot(self):
+        pipeline = self.build(bing=engine(*(str(n) for n in range(10))), sogou=engine("ok"))
+
+        async def download(url, **kwargs):
+            if url.endswith("ok"):
+                return IMAGE
+            raise ValueError("not image")
+
+        with patch.object(media, "fetch_public_resource", side_effect=download) as get:
+            result = await pipeline.find_unique_image("cat")
+        self.assertEqual(result.engine, "sogou")
+        self.assertEqual(get.await_count, 8)
+
+    async def test_opt_in_races_only_free_engines_and_cancels_slow_lookup(self):
+        first, second = engine("first"), engine("second")
+        pipeline = self.build(bing=first, sogou=second)
+        pipeline._backend.parallel_fallback = True
+        cancelled = asyncio.Event()
+
+        async def slow(*args):
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+
+        first.search_images.side_effect = slow
+        with patch.object(media, "_HEDGE_DELAY", 0.02), patch.object(media, "fetch_public_resource", return_value=IMAGE):
+            outcome = await asyncio.wait_for(pipeline.find_unique_image("cat"), 1)
+        self.assertEqual((outcome.engine, outcome.url), ("sogou", "https://example.org/second"))
+        self.assertTrue(cancelled.is_set())
+        self.assertFalse(pipeline._candidates._inflight)
+
+    async def test_cancellation_releases_reserved_urls(self):
+        pipeline = self.build(bing=engine("a"))
+        started = asyncio.Event()
+
+        async def wait_for_cancel(*args, **kwargs):
+            started.set()
+            await asyncio.Future()
+
+        with patch.object(media, "fetch_public_resource", side_effect=wait_for_cancel):
+            search = asyncio.create_task(pipeline.find_unique_image("cat"))
+            await asyncio.wait_for(started.wait(), 1)
+            reserved = pipeline._inflight_urls["cat"]
+            search.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await search
+            self.assertFalse(reserved.urls)
+        with patch.object(media, "fetch_public_resource", return_value=IMAGE):
+            self.assertEqual((await pipeline.find_unique_image("cat")).status, "ok")
 
     async def test_history_capacity_and_blank_queries(self):
         bing = engine("a")

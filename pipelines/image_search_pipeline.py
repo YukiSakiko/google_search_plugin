@@ -2,20 +2,23 @@
 
 from __future__ import annotations
 
+from collections import deque
+from collections.abc import AsyncIterator
+from contextlib import aclosing
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Literal, NamedTuple
+from weakref import WeakValueDictionary
 import asyncio
 import logging
 import random
 import time
-from collections import deque
-from contextvars import ContextVar
-from typing import TYPE_CHECKING, Literal
-from weakref import WeakValueDictionary
 
 from ..core.cache import AsyncTTLCache
 from ..core.image_media import encode_image
 from ..core.urls import is_http_url
 from ..core.workers import run_worker
 from ..search_engines.base import IMAGE_CANDIDATE_BATCH_SIZE, image_candidate_limit
+from ..search_engines.registry import ENGINE_SPECS
 from .engine_chain import EngineChain
 from .public_fetch import MAX_IMAGE_BYTES, fetch_public_resource
 
@@ -31,6 +34,23 @@ ImageResult = tuple[ImageSearchStatus, str | None, str | None, str]
 _IMAGE_ENGINES = ("you_images", "bing", "sogou", "duckduckgo")
 _REPEAT_WINDOW = 30 * 60
 _SEARCH_BUDGET = 28
+_DOWNLOAD_BUDGET = 12
+_HEDGE_DELAY = 2.0
+_STALL_DELAY = 0.35
+
+
+class ImageSearchOutcome(NamedTuple):
+    status: ImageSearchStatus
+    b64: str | None = None
+    url: str | None = None
+    mime_type: str = ""
+    engine: str | None = None
+
+
+@dataclass
+class _Reservations:
+    urls: set[str] = field(default_factory=set)
+    released: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 class ImageSearchPipeline:
@@ -54,72 +74,119 @@ class ImageSearchPipeline:
         )
         self._image_history = AsyncTTLCache[str, deque[tuple[str, float]]](maxsize=200, ttl=_REPEAT_WINDOW)
         self._history_size = min(max(30, backend_cfg.max_results * 3), 150)
-        self._query_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+        self._inflight_urls: WeakValueDictionary[str, _Reservations] = WeakValueDictionary()
         self._downloads = asyncio.Semaphore(4)
         self._decodes = asyncio.Semaphore(2)
-        self._last_engine = ContextVar[str | None]("image_search_engine", default=None)
         self._closed = False
 
-    @property
-    def last_engine(self) -> str | None:
-        return self._last_engine.get()
-
-    async def find_unique_image_b64(self, query: str) -> tuple[ImageSearchStatus, str | None, str | None]:
-        status, b64, url, _ = await self.find_unique_image_media(query)
-        return status, b64, url
-
     async def find_unique_image_media(self, query: str) -> ImageResult:
-        self._last_engine.set(None)
+        result = await self.find_unique_image(query)
+        return result.status, result.b64, result.url, result.mime_type
+
+    async def find_unique_image(self, query: str) -> ImageSearchOutcome:
         query = query.strip()
         if not query:
-            return "no_results", None, None, ""
+            return ImageSearchOutcome("no_results")
         if len(query) > 256:
             raise ValueError("图片搜索关键词不能超过 256 个字符")
         try:
             async with asyncio.timeout(_SEARCH_BUDGET):
                 return await self._find(query)
         except TimeoutError:
-            return "all_failed", None, None, ""
+            return ImageSearchOutcome("all_failed")
 
-    async def _find(self, query: str) -> ImageResult:
-        had_results = tried_download = False
-        attempted: set[str] = set()
-        for name in self._order:
-            if self._closed:
-                break
-            key = (name, query)
-            urls = await self._candidates.get_or_create(key, lambda name=name: self._load_candidates(name, query))
-            if not urls:
+    async def _candidate_sets(self, query: str) -> AsyncIterator[tuple[str, tuple[str, ...], int]]:
+        async def candidates(name: str) -> tuple[str, ...]:
+            return await self._candidates.get_or_create((name, query), lambda: self._load_candidates(name, query))
+
+        order = self._order
+        index = 0
+        while index < len(order) and not self._closed:
+            primary = order[index]
+            index += 1
+            if not (
+                self._backend.parallel_fallback and index < len(order)
+                and ENGINE_SPECS[primary].allow_parallel and ENGINE_SPECS[order[index]].allow_parallel
+            ):
+                yield primary, await candidates(primary), len(order) - index
                 continue
-            had_results = True
-            # 同一查询可合并服务端请求，但选图与确认发送要串行，避免并发返回同一张图。
-            async with self._query_locks.setdefault(query, asyncio.Lock()):
-                history = self._image_history.get(query)
-                now = time.monotonic()
-                while history and now - history[0][1] >= _REPEAT_WINDOW:
-                    history.popleft()
-                recent = {url for url, _ in history or ()}
-                candidates = [url for url in urls if url not in recent and url not in attempted]
-                if not candidates:
+
+            first = asyncio.create_task(candidates(primary))
+            pending = {first: primary}
+            try:
+                if not (await asyncio.wait((first,), timeout=_HEDGE_DELAY))[0]:
+                    pending[asyncio.create_task(candidates(order[index]))] = order[index]
+                    index += 1
+                while pending:
+                    done, _ = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                    task = next(t for t in pending if t in done)
+                    name = pending.pop(task)
+                    yield name, task.result(), len(order) - index + len(pending)
+            finally:
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+
+    def _recent(self, query: str) -> set[str]:
+        history = self._image_history.get(query)
+        now = time.monotonic()
+        while history and now - history[0][1] >= _REPEAT_WINDOW:
+            history.popleft()
+        return {url for url, _ in history or ()}
+
+    async def _find(self, query: str) -> ImageSearchOutcome:
+        had_results = False
+        attempted: set[str] = set()
+        budget = float(_DOWNLOAD_BUDGET)
+        reserved = self._inflight_urls.setdefault(query, _Reservations())
+        async with aclosing(self._candidate_sets(query)) as engines:
+            async for name, urls, later in engines:
+                if not urls:
                     continue
-                random.shuffle(candidates)
-                tried_download = True
-                selected = candidates[:IMAGE_CANDIDATE_BATCH_SIZE]
-                attempted.update(selected)
-                result = await self._race(selected)
-                if result is None:
-                    self._candidates.pop(key)
-                    continue
-                b64, url, mime = result
-                if history is None:
-                    history = deque(maxlen=self._history_size)
-                history.append((url, time.monotonic()))
-                self._image_history.put(query, history)
-                self._last_engine.set(name)
-                return "ok", b64, url, mime
-        if tried_download:
-            return "all_failed", None, None, ""
-        return ("no_unique" if had_results else "no_results"), None, None, ""
+                had_results = True
+                # 每家后续引擎至少留一次下载机会。各引擎共用总下载时限和尝试次数。
+                limit = IMAGE_CANDIDATE_BATCH_SIZE - len(attempted) - later
+                while limit > 0 and budget > 0 and not self._closed:
+                    excluded = attempted | self._recent(query)
+                    available = [url for url in urls if url not in excluded]
+                    candidates = [url for url in available if url not in reserved.urls]
+                    if not candidates:
+                        if not available:
+                            break
+                        reserved.released.clear()
+                        await reserved.released.wait()
+                        continue
+                    random.shuffle(candidates)
+                    selected = candidates[:1]
+                    reserved.urls.add(selected[0])
+                    try:
+                        # 先给同时到达的相同查询各预留一张，再预留剩余候选做竞速。
+                        await asyncio.sleep(0)
+                        blocked = reserved.urls | self._recent(query)
+                        extra = [url for url in candidates[1:] if url not in blocked][:limit - 1]
+                        reserved.urls.update(extra)
+                        selected.extend(extra)
+                        attempted.update(selected)
+                        start = time.monotonic()
+                        async with asyncio.timeout(budget):
+                            result = await self._race(selected)
+                        budget -= time.monotonic() - start
+                        if result is None:
+                            self._candidates.pop((name, query))
+                            break
+                        b64, url, mime = result
+                        history = self._image_history.get(query) or deque(maxlen=self._history_size)
+                        history.append((url, time.monotonic()))
+                        self._image_history.put(query, history)
+                        return ImageSearchOutcome("ok", b64, url, mime, name)
+                    finally:
+                        reserved.urls.difference_update(selected)
+                        reserved.released.set()
+                if len(attempted) >= IMAGE_CANDIDATE_BATCH_SIZE or budget <= 0:
+                    break
+        if attempted:
+            return ImageSearchOutcome("all_failed")
+        return ImageSearchOutcome("no_unique" if had_results else "no_results")
 
     async def _load_candidates(self, name: str, query: str) -> tuple[str, ...]:
         limit = image_candidate_limit(self._backend.max_results)
@@ -143,13 +210,15 @@ class ImageSearchPipeline:
 
     async def _download(self, url: str) -> tuple[str, str, str] | None:
         try:
-            async with self._downloads:
+            async with self._downloads, asyncio.timeout(5):
                 response = await fetch_public_resource(
                     url, proxy=self._backend.proxy, timeout=min(self._backend.content_timeout, 5),
                     max_bytes=MAX_IMAGE_BYTES, image_only=True, pool=self._fetch_pool,
+                    **({"user_agent": random.choice(self._backend.user_agents)} if self._backend.user_agents else {}),
                 )
                 async with self._decodes:
                     encoded, mime = await run_worker(encode_image, response.body, workers=self._workers)
+                del response
                 return encoded, url, mime
         except (OSError, ValueError) as exc:
             logger.debug("跳过不可用的候选图片：%s", type(exc).__name__)
@@ -157,27 +226,26 @@ class ImageSearchPipeline:
 
     async def _race(self, candidates: list[str]) -> tuple[str, str, str] | None:
         remaining = deque(candidates)
-        active: set[asyncio.Task[tuple[str, str, str] | None]] = set()
-        limit = 3
+        active: list[asyncio.Task[tuple[str, str, str] | None]] = []
         try:
-            async with asyncio.timeout(12):
-                while active or remaining:
-                    while remaining and len(active) < limit:
-                        active.add(asyncio.create_task(self._download(remaining.popleft())))
-                    done, _ = await asyncio.wait(
-                        active,
-                        timeout=0.5 if remaining and limit == 3 else None,
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-                    if not done:
-                        # 三条链接同时卡住时，额外试一张；仍受插件级四路下载上限约束。
-                        limit = 4
-                    for task in done:
-                        active.remove(task)
-                        if result := task.result():
-                            return result
-        except TimeoutError:
-            return None
+            while active or remaining:
+                while remaining and len(active) < 3:
+                    active.append(asyncio.create_task(self._download(remaining.popleft())))
+                done, _ = await asyncio.wait(
+                    active, timeout=_STALL_DELAY if remaining else None, return_when=asyncio.FIRST_COMPLETED,
+                )
+                if not done:
+                    # 只有有空余配额时才轮换第三路。前两路保留完整的单图时限。
+                    if self._downloads.locked():
+                        continue
+                    stalled = active.pop()
+                    stalled.cancel()
+                    await asyncio.gather(stalled, return_exceptions=True)
+                    continue
+                for task in done:
+                    active.remove(task)
+                    if result := task.result():
+                        return result
         finally:
             for task in active:
                 task.cancel()
