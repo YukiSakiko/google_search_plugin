@@ -132,6 +132,16 @@ class LensOverviewTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((matches[0].title, overview), ("网页来源", "延迟概览"))
 
                 await page.set_content(
+                    '<div data-scope-id="turn">正在生成…</div><a href="https://example.org/site">网页来源</a>'
+                    "<script>const answer = document.querySelector('div');"
+                    "setTimeout(() => answer.innerText = '这只', 100);"
+                    "setTimeout(() => answer.innerText = '这只鸟', 300);"
+                    "setTimeout(() => answer.innerText = '这只鸟是海鸥。', 500);</script>"
+                )
+                matches, overview = await asyncio.wait_for(lens._extract_from_page(page, 8), 2)
+                self.assertEqual((matches[0].title, overview), ("网页来源", "这只鸟是海鸥。"))
+
+                await page.set_content(
                     '<a href="https://example.org/source">网页来源</a><div aria-busy="true">仍在加载</div>'
                 )
                 started = time.monotonic()

@@ -15,6 +15,51 @@ _PNG = b"\x89PNG\r\n\x1a\n" + bytes(32)
 
 
 class LensConcurrencyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_real_browser_rejects_login_and_late_challenge_before_reusing_tab(self):
+        try:
+            from playwright.async_api import Error as PlaywrightError
+        except ImportError:
+            self.skipTest("未安装 Playwright")
+        with tempfile.TemporaryDirectory() as root:
+            lens = GoogleLensReverseEngine(profile_dir=root, overview_wait_seconds=3)
+            try:
+                try:
+                    ctx = await lens._ensure_context()
+                except PlaywrightError as exc:
+                    if missing_browser(exc):
+                        self.skipTest("未安装可用的 Chromium 浏览器")
+                    raise
+
+                async def login(route):
+                    await route.fulfill(content_type="text/html", body="Login")
+
+                async def challenge(route):
+                    await route.fulfill(
+                        content_type="text/html",
+                        body=(
+                            '<a href="https://example.org/irrelevant">错误来源</a>'
+                            "<script>setTimeout(() => { const form = document.createElement('form');"
+                            "form.id = 'captcha-form'; document.body.append(form) }, 120);</script>"
+                        ),
+                    )
+
+                await ctx.route("https://accounts.google.com/**", login)
+                await ctx.route("https://lens-test.invalid/**", challenge)
+                with patch.object(lens, "_upload_for_vsrid_url", side_effect=[
+                    ("https://accounts.google.com/login", ""), ("https://lens-test.invalid/search", ""),
+                ]) as upload:
+                    first = await lens.search(image_bytes=_PNG)
+                    self.assertIn("登录", first.error)
+                    self.assertFalse(first.has_useful_data)
+                    second = await lens.search(image_bytes=_PNG)
+                    self.assertTrue(second.captcha_triggered)
+                    self.assertFalse(second.has_useful_data)
+                    self.assertIsNone(lens._context)
+                    self.assertTrue((await lens.search(image_bytes=_PNG)).captcha_triggered)
+                    self.assertEqual(upload.await_count, 2)
+            finally:
+                await lens.aclose()
+
     async def test_parallel_tabs_reuse_one_browser_then_retire_when_idle(self):
         try:
             from playwright.async_api import Error as PlaywrightError

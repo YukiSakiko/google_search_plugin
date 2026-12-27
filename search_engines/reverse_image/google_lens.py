@@ -54,9 +54,8 @@ _LENS_UPLOAD_URL = "https://lens.google.com/v3/upload"
 _LOGIN_FINISH_TIMEOUT = 5.0
 _SEARCH_TABS = 3
 _CAPTCHA_ERROR = "Google Lens 需要完成验证，请检查登录状态或稍后重试。"
-_CHALLENGE_SELECTOR = """() => !!document.querySelector(
-    '.g-recaptcha, iframe[src*="recaptcha"], form#captcha-form, [name="solveSimpleChallenge"]'
-)"""
+_CHALLENGE_CSS = '.g-recaptcha, iframe[src*="recaptcha"], form#captcha-form, [name="solveSimpleChallenge"]'
+_CHALLENGE_SELECTOR = f"() => !!document.querySelector('{_CHALLENGE_CSS}')"
 _RESULT_HOSTS = {"lens.google.com", *GOOGLE_SEARCH_DOMAINS, *("www." + host for host in GOOGLE_SEARCH_DOMAINS)}
 _BLOCKED_MEDIA = {"image", "media", "font"}
 
@@ -124,8 +123,13 @@ _SNAPSHOT_OPTIONS = {
     "labels": sorted(_AIO_LABELS),
     "noise": sorted(_AIO_NOISE_LINES),
     "internalHosts": list(GOOGLE_INTERNAL_HOSTS),
+    "challengeSelector": _CHALLENGE_CSS,
 }
 _STABLE_SECONDS = 0.35
+
+
+class _VerificationRequired(Exception):
+    pass
 
 
 class _ResultRequests:
@@ -179,7 +183,8 @@ class _ResultRequests:
             await self._idle.wait()
 
 # 返回同一次 DOM 读取中得到的概览和外链，避免等待结束时组件已经被替换。
-_LENS_RESULT_SNAPSHOT = r"""({limit, labels, noise, internalHosts}) => {
+_LENS_RESULT_SNAPSHOT = r"""({limit, labels, noise, internalHosts, challengeSelector}) => {
+    if (document.querySelector(challengeSelector)) return {challenge: true, links: []};
     const norm = s => (s || '').replace(/\s+/g, ' ').replace(/\u2060/g, '').trim();
     const visible = e => {
         if (e.closest('[hidden], [aria-hidden="true"]')) return false;
@@ -204,7 +209,8 @@ _LENS_RESULT_SNAPSHOT = r"""({limit, labels, noise, internalHosts}) => {
         }
         if (!visible(block)) continue;
         pending = true;
-        if (block.closest('[aria-busy="true"]')) continue;
+        if (block.closest('[aria-busy="true"]') ||
+            Array.from(block.querySelectorAll('[aria-busy="true"]')).some(visible)) continue;
         // 标题、按钮和引用链接都可能先于正文出现。
         const nodes = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
         let found = false;
@@ -238,7 +244,7 @@ _LENS_RESULT_SNAPSHOT = r"""({limit, labels, noise, internalHosts}) => {
 # DOM 变化合并到下一帧读取。链接和标题保持稳定且无概览占位时才可提前结束。
 _WAIT_FOR_RESULT = r"""options => new Promise(resolve => {
     const snapshot = """ + _LENS_RESULT_SNAPSHOT + r""";
-    let timer, frame, lastLinks = '', since = 0;
+    let timer, frame, lastResult = '', since = 0;
     const finish = result => {
         observer.disconnect();
         clearTimeout(timer);
@@ -249,13 +255,16 @@ _WAIT_FOR_RESULT = r"""options => new Promise(resolve => {
     const inspect = () => {
         frame = 0;
         const result = snapshot(options);
-        if (result.aio || (!options.overviewOnly && result.links.length)) return finish(result);
-        if (!options.overviewOnly) return;
+        if (result.challenge) return finish(result);
+        if (!options.overviewOnly) {
+            if (result.links.length || result.aio) return finish({...result, streaming: !!result.aio});
+            return;
+        }
         clearTimeout(timer);
-        if (!result.links.length || result.busy) { lastLinks = ''; return; }
-        const signature = JSON.stringify(result.links);
+        if (!result.aio && (!result.links.length || result.busy)) { lastResult = ''; return; }
+        const signature = JSON.stringify([result.aio, result.links]);
         const now = performance.now();
-        if (signature !== lastLinks) { since = now; lastLinks = signature; }
+        if (signature !== lastResult) { since = now; lastResult = signature; }
         const remaining = options.stableMs - (now - since);
         if (remaining <= 0) return finish(result);
         timer = setTimeout(inspect, Math.ceil(remaining));
@@ -542,12 +551,15 @@ class GoogleLensReverseEngine:
                 await close_handle(handle, "dispose")
 
         payload = await wait_for_result(False, min(self.timeout, 10))
-        if payload.get("links") and not payload.get("aio") and self.overview_wait_seconds:
+        if payload.get("challenge"):
+            raise _VerificationRequired
+        pending = payload.get("streaming") or (payload.get("links") and not payload.get("aio"))
+        if pending and self.overview_wait_seconds:
             deadline = time.monotonic() + self.overview_wait_seconds
             remaining = self.overview_wait_seconds
             while remaining > 0:
                 later = await wait_for_result(True, remaining)
-                if not later or later.get("aio") or requests is None or requests.quiet:
+                if not later or later.get("challenge") or requests is None or requests.quiet:
                     break
                 try:
                     await requests.wait_until_idle(deadline)
@@ -559,7 +571,13 @@ class GoogleLensReverseEngine:
                 # 等概览期间可能陆续出现更多外链，返回页面的最新结果。
                 later = await page.evaluate(_LENS_RESULT_SNAPSHOT, options)
             if later:
-                payload = {**later, "links": (later.get("links") or []) + payload["links"]}
+                if later.get("challenge"):
+                    raise _VerificationRequired
+                payload = {
+                    **later,
+                    "aio": later.get("aio") or payload.get("aio"),
+                    "links": (later.get("links") or []) + payload.get("links", []),
+                }
 
         collector = MatchCollector(max_results, self.engine)
         for item in payload.get("links") or []:
@@ -864,6 +882,8 @@ class GoogleLensReverseEngine:
                 with requests.watch(page):
                     with _measure(timings, "导航"):
                         await page.goto(vsrid_url, wait_until="domcontentloaded", timeout=self.timeout * 1000)
+                        if urlparse(page.url).hostname == "accounts.google.com":
+                            return ReverseImageOutput(engine=self.engine, error="Google Lens 需要登录 Google 账号")
                         if self._is_sorry_page(page.url, "") or await page.evaluate(_CHALLENGE_SELECTOR):
                             return self._challenge()
 
@@ -875,6 +895,8 @@ class GoogleLensReverseEngine:
                     matches=matches,
                     ai_overview=ai_overview,
                 )
+            except _VerificationRequired:
+                return self._challenge()
             except asyncio.CancelledError:
                 if acquired:
                     self._retire_browser = True
