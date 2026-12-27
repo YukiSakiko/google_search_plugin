@@ -27,15 +27,19 @@ uv pip install -r requirements.txt -i https://mirrors.aliyun.com/pypi/simple
 2. 需要密钥的引擎每项填一把，多把密钥会随机轮换。AnySearch 和 Keenable 可留空。
 3. 在“常用设置 → 搜索引擎顺序”逐行选择引擎，拖动左侧手柄调整上下顺序；越靠上越优先，失败或无结果时尝试下一行。需要代理时，按需填写代理地址。
 
-列表只会尝试已启用的引擎，清空列表则停止关键词搜索。旧配置会保留首选引擎和后备顺序。网页搜索会合并同一时刻的重复请求，成功结果最多缓存 3 分钟。多把密钥共用单个引擎的超时，整条引擎链最多等待 45 秒。
+列表只会尝试已启用的引擎，清空列表则停止关键词搜索。网页关键词结果最多缓存 3 分钟，同一时刻的重复请求会合并。多把密钥共用单个引擎的超时，普通引擎合计最多等待 45 秒。DeepSeek 联网生成单独计时，取模型超时和 45 秒中的较大值。
 
-AnySearch、Exa、Webz.io 和 Keenable 的结果直接交给麦麦。AnySearch 和 Exa 受单页正文上限控制，设为 0 可保留完整片段。其他需要总结的网页复用麦麦的模型任务。网页和图片仅支持公网 HTTP/HTTPS 链接，代理环境也会检查目标地址。
+AnySearch、Exa、Webz.io 和 Keenable 的结果直接交给麦麦。默认按排名保留完整条目，总计最多 24,000 字符，首条本身超限时会截短。AnySearch 和 Exa 还受单页正文上限限制。要保留全部片段，可将对应上限设为 0。Tavily 可选直接使用引擎提供的答案。
+
+默认按顺序搜索。在高级设置开启“同时尝试备用免费引擎”后，免费搜索超过 2 秒未完成时可并行请求相邻的免费引擎。该选项可能将同一个搜索词发送给多家服务。
+
+网页和图片仅支持公网 HTTP/HTTPS 链接。默认在本机校验地址。使用模拟 IP 的代理时，仅在你信任该代理且它会阻止访问内网的情况下，才可关闭“使用代理时在本机校验公网地址”。
 
 密钥申请：[Tavily](https://app.tavily.com)、[Webz.io](https://webz.io)、[You](https://you.com/platform)、[AnySearch](https://anysearch.com)、[Exa](https://exa.ai)、[Keenable](https://app.keenable.ai)。
 
 Webz.io 新闻搜索默认关闭，提供近 30 天的新闻摘录和发布日期，条数可在「常用设置」调整。密钥填在搜索引擎页；留空时使用 `WEBZ_API_TOKEN`。
 
-Keenable 默认关闭。启用后直接返回完整片段，条数可在「常用设置」调整。无论是否填写密钥，服务商[默认记录搜索词、结果和 IP 地址](https://docs.keenable.ai/data-privacy)。
+Keenable 默认关闭，返回条数可在「常用设置」调整。无论是否填写密钥，服务商[默认记录搜索词、结果和 IP 地址](https://docs.keenable.ai/data-privacy)。
 
 作者提供的临时邮箱：[邮箱 1](https://xiaowan258.me)、[邮箱 2](https://mail.xiaowan.me)。
 
@@ -67,7 +71,9 @@ Keenable 默认关闭。启用后直接返回完整片段，条数可在「常�
 
 必应识图通过 HTTP 直接查询已校验的公网图片链接。聊天图片和带查询参数或片段的链接会改为上传图片，避免转发链接中的临时凭据。未取得来源网页时，必应推测的检索词只作为线索。
 
-Google Lens 优先返回 AI 概览。如果网页先出现，默认再等 6 秒，未读到概览时会说明并返回链接。等待时间可在“高级设置 → 以图搜图引擎参数”中调整，设为 0 表示不额外等待。只有链接或检索词的结果首次最多缓存 15 秒，反复缺少完整结果时逐步延长到 10 分钟。
+Google Lens 优先返回 AI 概览。网页先出现时默认最多再等 6 秒，结果稳定且没有概览正在生成时会提前返回。等待时间可在“高级设置 → 以图搜图引擎参数”中调整，设为 0 表示不额外等待。Lens 只有链接时首次最多缓存 60 秒，必应只有检索词时首次最多缓存 15 秒，反复缺少完整结果时逐步延长到 10 分钟。
+
+“允许多家服务同时识图”默认关闭。开启后，符合条件的公网链接可同时交给 Yandex 和必应。Lens 超过 7 秒未完成时可提前请求 Yandex，可能向多家服务发送同一张图片。
 
 Google Lens 首次使用时需要启动浏览器，连续空闲 5 分钟后会关闭。已有登录目录会继续使用，新资料保存在麦麦分配的插件数据目录。可在麦麦项目根目录用公开的 Python 标志测试，不读取账号登录资料。
 
@@ -90,7 +96,9 @@ uv run --no-sync python plugins/google_search_plugin/tools/probe_reverse_image.p
 
 在插件目录运行 `uv pip install -r requirements-dev.txt` 和 `python -m pytest -q`。单独检出时会跳过依赖宿主的测试，在麦麦仓库内还会启动隔离的 Runner 验证注册和热更新。测试不读取用户密钥。
 
-真实联网可运行 `python tools/probe_search_apis.py --provider exa --config config.toml --num-results 2 --check-cache`。支持 `exa`、`anysearch`、`webz`、`keenable`，会使用对应服务额度。
+真实联网可运行 `python tools/probe_search_apis.py --provider exa --config config.toml --num-results 2 --check-cache`。支持 `exa`、`anysearch`、`webz`、`keenable`，会使用对应服务额度。加上 `--check-pool` 会清空结果缓存，再请求一次以验证连接复用。
+
+离线性能对照、故障注入和浏览器资源检查见[基准测试说明](tools/benchmarks/README.md)。
 
 ## 鸣谢
 
@@ -100,4 +108,4 @@ uv run --no-sync python plugins/google_search_plugin/tools/probe_reverse_image.p
 
 ## Star History
 
-[![Star History Chart](https://api.star-history.com/image?repos=XXXxx7258/google_search_plugin&type=timeline&legend=top-left)](https://www.star-history.com/?repos=XXXxx7258%2Fgoogle_search_plugin&type=timeline&legend=top-left)
+[![Star History Chart](https://api.star-history.com/image?repos=YukiSakiko/google_search_plugin&type=timeline&legend=top-left)](https://www.star-history.com/?repos=YukiSakiko%2Fgoogle_search_plugin&type=timeline&legend=top-left)
