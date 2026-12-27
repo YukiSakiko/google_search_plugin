@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
+from typing import Any, NamedTuple
+from urllib.parse import urljoin, urlsplit
 import asyncio
 import json
 import logging
 import re
-from typing import Any, NamedTuple
-from urllib.parse import urljoin, urlsplit
 
 from ..core.html import extract_fragment
 from ..core.urls import is_http_url

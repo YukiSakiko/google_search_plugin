@@ -7,6 +7,7 @@ import unittest
 import zlib
 
 from PIL import Image
+
 from plugins.google_search_plugin.core import image_media as media
 
 

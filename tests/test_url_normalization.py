@@ -1,8 +1,8 @@
 """共享地址校验和各搜索引擎跳转链接的回归测试。"""
 
+from urllib.parse import urlencode
 import base64
 import unittest
-from urllib.parse import urlencode
 
 from plugins.google_search_plugin.core.urls import decode_bing_redirect, is_http_url, normalize_url
 from plugins.google_search_plugin.search_engines.base import BaseSearchEngine

@@ -7,6 +7,7 @@ from time import perf_counter
 import asyncio
 
 from PIL import Image
+
 from plugins.google_search_plugin.search_engines.reverse_image.google_lens import GoogleLensReverseEngine
 
 from . import stats

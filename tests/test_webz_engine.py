@@ -9,8 +9,9 @@ import json
 import os
 import unittest
 
-from plugins.google_search_plugin.search_engines.webz import WebzEngine
 from provider_http import response_context, session_context
+
+from plugins.google_search_plugin.search_engines.webz import WebzEngine
 
 _TOKEN = "fixture-webz-token"
 _ENV_TOKEN = "fixture-env-webz-token"

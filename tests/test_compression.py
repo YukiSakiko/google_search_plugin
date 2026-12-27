@@ -1,7 +1,7 @@
+from functools import partial
 import gzip
 import unittest
 import zlib
-from functools import partial
 
 import brotli
 

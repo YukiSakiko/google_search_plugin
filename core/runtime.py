@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import asyncio
-import logging
 from collections import deque
 from functools import cached_property, partial
 from typing import TYPE_CHECKING
+import asyncio
+import logging
 
 from ..pipelines.engine_chain import EngineChain
 from ..pipelines.llm_runner import LLMRunner

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-import asyncio
-import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
+import asyncio
+import unittest
+
+from provider_http import response_context, session_context
 
 from plugins.google_search_plugin.config import EnginesSection, SearchBackendSection
 from plugins.google_search_plugin.pipelines.engine_chain import EngineChain, SearchResponse
@@ -13,7 +15,6 @@ from plugins.google_search_plugin.pipelines.llm_runner import LLMCallError
 from plugins.google_search_plugin.pipelines.search_pipeline import SearchPipeline, _format_direct_results
 from plugins.google_search_plugin.search_engines.base import SearchResult
 from plugins.google_search_plugin.search_engines.registry import EngineSpec
-from provider_http import response_context, session_context
 
 _ENGINE_NAMES = (
     "deepseek",

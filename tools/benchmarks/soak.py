@@ -14,11 +14,12 @@ import threading
 
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+import psutil
+
 from plugins.google_search_plugin.pipelines import content_fetcher, image_search_pipeline, public_fetch
 from plugins.google_search_plugin.pipelines.engine_chain import SearchResponse
 from plugins.google_search_plugin.plugin import GoogleSearchPlugin
 from plugins.google_search_plugin.search_engines.base import SearchResult
-import psutil
 
 from . import stats
 from .faults import _png

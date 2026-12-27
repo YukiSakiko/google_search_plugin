@@ -7,11 +7,11 @@ LLM 查询重写。工具调用结果由 host 的 maisaka.reasoning_engine 自�
 
 from __future__ import annotations
 
-import logging
-import sys
 from collections.abc import Awaitable, Callable
 from itertools import islice
 from typing import TYPE_CHECKING, NamedTuple
+import logging
+import sys
 
 from ..core.cache import AsyncTTLCache
 from ..core.urls import is_http_url

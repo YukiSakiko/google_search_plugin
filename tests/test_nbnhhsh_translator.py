@@ -3,6 +3,7 @@ import unittest
 
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+
 from plugins.google_search_plugin.config import TranslationSection
 from plugins.google_search_plugin.core.http import HttpTransport
 from plugins.google_search_plugin.translators import NbnhhshTranslator, TranslatorAPIError

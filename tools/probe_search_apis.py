@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 import argparse
 import asyncio
 import json
@@ -9,9 +12,6 @@ import logging
 import sys
 import time
 import tomllib
-from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
 
 if __package__:
     from ._bootstrap import bootstrap_plugin

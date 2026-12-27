@@ -1,5 +1,5 @@
-import unittest
 from copy import deepcopy
+import unittest
 
 from plugins.google_search_plugin.config import EnginesSection, GoogleSearchPluginConfig, SearchBackendSection
 from plugins.google_search_plugin.config_migration import build_legacy_upgrade_template, migrate_raw_config

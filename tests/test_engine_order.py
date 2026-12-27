@@ -2,8 +2,9 @@
 
 import unittest
 
-from plugins.google_search_plugin.config import SearchBackendSection
 from pydantic import ValidationError
+
+from plugins.google_search_plugin.config import SearchBackendSection
 
 
 class SearchEngineOrderConfigTests(unittest.TestCase):

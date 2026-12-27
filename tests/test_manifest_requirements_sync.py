@@ -1,5 +1,5 @@
-import json
 from pathlib import Path
+import json
 import unittest
 
 from plugins.google_search_plugin.config import GoogleSearchPluginConfig

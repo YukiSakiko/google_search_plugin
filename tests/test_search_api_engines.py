@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from unittest.mock import patch
 import asyncio
 import unittest
-from unittest.mock import patch
+
+from provider_http import response_context, session_context
 
 from plugins.google_search_plugin.search_engines.anysearch import AnySearchEngine
 from plugins.google_search_plugin.search_engines.exa import ExaEngine
-from provider_http import response_context, session_context
 
 
 def anysearch_body(results: list[object]) -> dict:

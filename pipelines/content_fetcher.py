@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from typing import TYPE_CHECKING
 import asyncio
 import hashlib
 import logging
 import random
 import sys
-from collections.abc import Callable
-from typing import TYPE_CHECKING
 
 from ..core.cache import AsyncTTLCache
 from ..core.html import extract_article

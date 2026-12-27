@@ -1,7 +1,7 @@
+from unittest.mock import AsyncMock, patch
 import asyncio
 import unittest
 import weakref
-from unittest.mock import AsyncMock, patch
 
 from plugins.google_search_plugin.core.cache import AsyncTTLCache
 

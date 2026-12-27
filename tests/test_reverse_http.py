@@ -4,8 +4,9 @@ import asyncio
 import json
 import unittest
 
-from plugins.google_search_plugin.search_engines.reverse_image import YandexVisualEngine
 from provider_http import response_context
+
+from plugins.google_search_plugin.search_engines.reverse_image import YandexVisualEngine
 
 _PNG = b"\x89PNG\r\n\x1a\n" + bytes(32)
 

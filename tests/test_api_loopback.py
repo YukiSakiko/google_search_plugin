@@ -10,6 +10,7 @@ import unittest
 from aiohttp import ClientSession, web
 from aiohttp.test_utils import TestServer
 from maibot_sdk import PluginContext
+
 from plugins.google_search_plugin.plugin import create_plugin
 
 

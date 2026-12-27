@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+from typing import Any
 import asyncio
 import logging
-from typing import Any
 
 from ..core.urls import is_http_url
 from ..core.workers import run_worker

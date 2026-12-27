@@ -13,6 +13,7 @@ import threading
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 from PIL import Image
+
 from plugins.google_search_plugin.core.http import HttpTransport, ResponseTooLarge, read_limited
 from plugins.google_search_plugin.core.workers import WorkerPool
 from plugins.google_search_plugin.pipelines import image_search_pipeline as images

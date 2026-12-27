@@ -1,9 +1,9 @@
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 import asyncio
 import sys
 import threading
 import unittest
-from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
 
 from plugins.google_search_plugin.core.workers import WorkerPool
 from plugins.google_search_plugin.search_engines.duckduckgo import DuckDuckGoEngine

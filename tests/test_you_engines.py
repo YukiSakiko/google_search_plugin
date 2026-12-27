@@ -7,6 +7,8 @@ import asyncio
 import json
 import unittest
 
+from provider_http import response_context, session_context
+
 from plugins.google_search_plugin.core.urls import is_http_url
 from plugins.google_search_plugin.search_engines.you import (
     YouContentsClient,
@@ -14,7 +16,6 @@ from plugins.google_search_plugin.search_engines.you import (
     YouLiveNewsEngine,
     YouSearchEngine,
 )
-from provider_http import response_context, session_context
 
 _CONFIG = {"api_keys": ["fixture"], "max_results": 3}
 _A = "https://example.com/a"

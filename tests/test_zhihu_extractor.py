@@ -1,17 +1,18 @@
 """知乎专用请求的 Cookie 边界与公开页面状态解析。"""
 
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+from urllib.parse import urlsplit
 import asyncio
 import gzip
 import json
 import unittest
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
-from urllib.parse import urlsplit
 
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 from curl_cffi import CurlOpt, requests
 from curl_cffi.curl import CURL_WRITEFUNC_ERROR
+
 from plugins.google_search_plugin.pipelines import zhihu_extractor as zhihu
 
 

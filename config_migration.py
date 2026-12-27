@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import logging
 from collections.abc import Mapping
 from typing import Any, Literal, get_args
+import logging
 
 from .search_engines.registry import ENGINE_SPECS
 

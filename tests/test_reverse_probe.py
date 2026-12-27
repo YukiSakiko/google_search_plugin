@@ -12,6 +12,7 @@ import unittest
 
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+
 from plugins.google_search_plugin.pipelines import public_fetch
 from plugins.google_search_plugin.search_engines.reverse_image import yandex_visual
 from plugins.google_search_plugin.tools import probe_reverse_image

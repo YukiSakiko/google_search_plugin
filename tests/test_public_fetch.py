@@ -1,17 +1,18 @@
 """公网下载在受控 HTTP 服务上跑真实套接字和压缩流，不依赖外部网络。"""
 
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 import asyncio
 import gzip
 import socket
 import tracemalloc
 import unittest
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
 
 from aiohttp import TraceConfig, web
 from aiohttp.test_utils import TestServer
-from plugins.google_search_plugin.pipelines import public_fetch as public
 from yarl import URL
+
+from plugins.google_search_plugin.pipelines import public_fetch as public
 
 
 class AddressTests(unittest.IsolatedAsyncioTestCase):

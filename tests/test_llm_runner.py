@@ -1,6 +1,6 @@
+from unittest.mock import AsyncMock
 import asyncio
 import unittest
-from unittest.mock import AsyncMock
 
 from maibot_sdk import PluginContext
 

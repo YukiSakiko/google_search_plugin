@@ -1,7 +1,7 @@
+from unittest.mock import AsyncMock, patch
 import asyncio
 import json
 import unittest
-from unittest.mock import AsyncMock, patch
 
 from plugins.google_search_plugin.config import EnginesSection, SearchBackendSection
 from plugins.google_search_plugin.core.workers import WorkerPool

@@ -7,6 +7,8 @@ import base64
 import socket
 import unittest
 
+from yarl import URL
+
 from plugins.google_search_plugin.config import GoogleSearchPluginConfig, ReverseImageSection, SearchBackendSection
 from plugins.google_search_plugin.pipelines import public_fetch
 from plugins.google_search_plugin.pipelines.image_search_pipeline import ImageSearchPipeline
@@ -16,7 +18,6 @@ from plugins.google_search_plugin.search_engines.reverse_image.base import (
     ReverseImageOutput,
     verify_image_data,
 )
-from yarl import URL
 
 PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC")
 

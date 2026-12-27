@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import codecs
-import logging
-import re
 from functools import cache
 from html.parser import HTMLParser
 from threading import local
+import codecs
+import logging
+import re
 
 from lxml import etree
 from lxml import html as lxml_html

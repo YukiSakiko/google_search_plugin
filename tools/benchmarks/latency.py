@@ -14,6 +14,7 @@ import tracemalloc
 
 from aiohttp import ClientSession
 from PIL import Image
+
 from plugins.google_search_plugin.config import EnginesSection, SearchBackendSection
 from plugins.google_search_plugin.pipelines import content_fetcher as fetch
 from plugins.google_search_plugin.pipelines import public_fetch

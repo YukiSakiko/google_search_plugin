@@ -13,6 +13,7 @@ import unittest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 from curl_cffi import requests
+
 from plugins.google_search_plugin.pipelines.reverse_image_pipeline import format_reverse_image_output
 from plugins.google_search_plugin.search_engines.reverse_image import bing_visual as bing
 from plugins.google_search_plugin.search_engines.reverse_image.bing_visual import BingVisualEngine

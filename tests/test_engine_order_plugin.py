@@ -2,8 +2,8 @@
 
 from copy import deepcopy
 from types import SimpleNamespace
-import unittest
 from unittest.mock import AsyncMock, Mock
+import unittest
 
 from plugins.google_search_plugin.config import LEGACY_ENGINE_ORDER, SearchBackendSection
 from plugins.google_search_plugin.plugin import GoogleSearchPlugin

@@ -5,10 +5,11 @@ import asyncio
 import base64
 import unittest
 
+from provider_http import response_context, session_context
+
 from plugins.google_search_plugin.config import GoogleSearchPluginConfig
 from plugins.google_search_plugin.pipelines import image_search_pipeline as media
 from plugins.google_search_plugin.pipelines.public_fetch import PublicResource
-from provider_http import response_context, session_context
 
 PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC")
 IMAGE = PublicResource(PNG, "application/octet-stream", None)

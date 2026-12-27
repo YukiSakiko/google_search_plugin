@@ -12,7 +12,7 @@ import logging
 
 from maibot_sdk import Command, MaiBotPlugin
 
-from .config import GoogleSearchPluginConfig, LEGACY_ENGINE_ORDER
+from .config import LEGACY_ENGINE_ORDER, GoogleSearchPluginConfig
 from .config_migration import build_legacy_upgrade_template, migrate_raw_config
 from .config_ui import build_config_ui_schema
 from .core.runtime import PluginRuntime, RetiredRuntimes

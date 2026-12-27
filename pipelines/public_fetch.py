@@ -2,18 +2,18 @@
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from typing import Any
+from urllib.parse import quote, urlsplit
 import asyncio
 import ipaddress
 import logging
 import re
 import socket
-from contextlib import asynccontextmanager
-from dataclasses import dataclass
-from typing import Any
-from urllib.parse import quote, urlsplit
 
-import aiohttp
 from yarl import URL
+import aiohttp
 
 from ..core.compression import InvalidEncoding, ResponseTooLarge, iter_decoded
 from ..core.urls import is_http_url

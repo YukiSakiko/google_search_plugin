@@ -1,8 +1,8 @@
-import asyncio
 from copy import deepcopy
 from types import SimpleNamespace
-import unittest
 from unittest.mock import AsyncMock, patch
+import asyncio
+import unittest
 
 from maibot_sdk import PluginContext
 

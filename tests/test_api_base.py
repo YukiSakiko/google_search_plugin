@@ -8,8 +8,9 @@ import gzip
 import json
 import unittest
 
-from plugins.google_search_plugin.search_engines.api_base import JsonApiEngine, ProviderUnavailable
 from provider_http import response_context, session_context
+
+from plugins.google_search_plugin.search_engines.api_base import JsonApiEngine, ProviderUnavailable
 
 _ENDPOINT = "https://api.example.com/search"
 _LOGGER = "plugins.google_search_plugin.search_engines.api_base"

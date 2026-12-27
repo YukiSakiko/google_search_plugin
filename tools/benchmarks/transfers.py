@@ -10,6 +10,7 @@ import tracemalloc
 from aiohttp import ClientSession, web
 from aiohttp.test_utils import TestServer
 from PIL import Image
+
 from plugins.google_search_plugin.search_engines.reverse_image.base import ReverseImageMatch, ReverseImageOutput
 from plugins.google_search_plugin.search_engines.you import YouContentsClient
 

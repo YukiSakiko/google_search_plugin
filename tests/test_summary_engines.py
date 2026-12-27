@@ -5,13 +5,14 @@ from __future__ import annotations
 from unittest.mock import AsyncMock, patch
 import unittest
 
+from provider_http import response_context, session_context
+
 from plugins.google_search_plugin.config import EnginesSection, SearchBackendSection
 from plugins.google_search_plugin.pipelines.engine_chain import EngineChain
 from plugins.google_search_plugin.pipelines.search_pipeline import SearchPipeline
 from plugins.google_search_plugin.search_engines.deepseek import DeepSeekEngine
 from plugins.google_search_plugin.search_engines.exa import ExaEngine
 from plugins.google_search_plugin.search_engines.tavily import TavilyEngine
-from provider_http import response_context, session_context
 
 
 def _entry(name: str) -> dict:

@@ -1,6 +1,6 @@
+from unittest.mock import patch
 import codecs
 import unittest
-from unittest.mock import patch
 
 from plugins.google_search_plugin.core import html
 

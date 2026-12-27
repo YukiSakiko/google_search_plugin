@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
+from typing import TYPE_CHECKING
 import hashlib
 import logging
 import sys
-from collections.abc import Awaitable, Callable
-from typing import TYPE_CHECKING
 
 from ..core.cache import AsyncTTLCache
 from ..core.urls import is_http_url as is_url

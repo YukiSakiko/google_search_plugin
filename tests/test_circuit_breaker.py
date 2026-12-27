@@ -6,11 +6,12 @@ from unittest.mock import AsyncMock, patch
 import asyncio
 import unittest
 
+from provider_http import response_context, session_context
+
 from plugins.google_search_plugin.config import EnginesSection, SearchBackendSection
 from plugins.google_search_plugin.pipelines.engine_chain import EngineChain, SearchResponse, search_time_budget
 from plugins.google_search_plugin.search_engines.base import SearchResult
 from plugins.google_search_plugin.search_engines.registry import EngineSpec
-from provider_http import response_context, session_context
 
 _CLOCK = "plugins.google_search_plugin.pipelines.engine_chain.monotonic"
 _DELAY = "plugins.google_search_plugin.pipelines.engine_chain._HEDGE_DELAY"

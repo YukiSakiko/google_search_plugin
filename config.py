@@ -4,16 +4,15 @@
 ``model_config``——Pydantic v2 把这个名字保留给 BaseModel 的元数据属性。
 """
 
-import json
 from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import urlsplit
 from typing import Literal, cast
-
-from pydantic import PrivateAttr, field_validator, model_validator
+from urllib.parse import urlsplit
+import json
 
 from maibot_sdk import Field, PluginConfigBase
+from pydantic import PrivateAttr, field_validator, model_validator
 
 from .config_migration import (
     ENGINE_LABELS,

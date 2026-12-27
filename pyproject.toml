@@ -11,6 +11,10 @@ pythonpath = ["tools", "tests"]
 target-version = "py311"
 line-length = 120
 
+[tool.ruff.lint.isort]
+from-first = true
+known-first-party = ["plugins"]
+
 [tool.ruff.lint.per-file-ignores]
 # 命令行工具要先在独立仓库下注册插件包名。
 "tools/google_lens_login.py" = ["E402"]

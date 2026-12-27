@@ -7,10 +7,11 @@ import asyncio
 import json
 import unittest
 
+from provider_http import response_context, session_context
+
 from plugins.google_search_plugin.config import EnginesSection, SearchBackendSection
 from plugins.google_search_plugin.search_engines.keenable import KeenableEngine
 from plugins.google_search_plugin.search_engines.registry import EngineRegistry
-from provider_http import response_context, session_context
 
 ROWS = {
     "results": [

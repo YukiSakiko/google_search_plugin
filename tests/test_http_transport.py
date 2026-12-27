@@ -1,10 +1,10 @@
+from unittest.mock import patch
 import gzip
 import unittest
-from unittest.mock import patch
 
-import aiohttp
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+import aiohttp
 
 from plugins.google_search_plugin.core.http import HttpTransport, ResponseTooLarge, read_limited, session_scope
 from plugins.google_search_plugin.tools.http_timing import connection_trace

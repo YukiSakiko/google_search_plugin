@@ -1,7 +1,7 @@
+from unittest.mock import patch
 import asyncio
 import threading
 import unittest
-from unittest.mock import patch
 
 from plugins.google_search_plugin.core.workers import WorkerPool, run_worker
 

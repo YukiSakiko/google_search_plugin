@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import zlib
 from collections.abc import AsyncIterable, AsyncIterator
+import zlib
 
 import brotli
 

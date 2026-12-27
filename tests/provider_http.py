@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Awaitable, Callable
 from unittest.mock import MagicMock
+import json
 
 
 def response_context(

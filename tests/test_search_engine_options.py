@@ -6,13 +6,14 @@ from unittest.mock import patch
 import json
 import unittest
 
+from pydantic import ValidationError
+
 from plugins.google_search_plugin.config import EnginesSection, SearchBackendSection
 from plugins.google_search_plugin.search_engines.anysearch import AnySearchEngine
 from plugins.google_search_plugin.search_engines.exa import ExaEngine
 from plugins.google_search_plugin.search_engines.registry import EngineRegistry
 from plugins.google_search_plugin.search_engines.tavily import TavilyEngine
 from plugins.google_search_plugin.search_engines.webz import WebzEngine
-from pydantic import ValidationError
 
 
 class SearchEngineOptionTests(unittest.TestCase):

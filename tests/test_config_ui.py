@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Iterator
 from copy import deepcopy
-from typing import Any, Iterator
-
+from typing import Any
 import unittest
 
 from maibot_sdk.config import generate_plugin_config_schema

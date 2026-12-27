@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+from unittest.mock import patch
 import argparse
 import json
 import unittest
-from types import SimpleNamespace
-from unittest.mock import patch
+
+from provider_http import response_context
 
 from plugins.google_search_plugin.tools.probe_search_apis import probe
-from provider_http import response_context
 
 
 def _options(**overrides) -> argparse.Namespace:

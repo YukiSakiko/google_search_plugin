@@ -1,8 +1,8 @@
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 import asyncio
 import threading
 import unittest
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
 
 from plugins.google_search_plugin.core.workers import WorkerPool
 from plugins.google_search_plugin.pipelines import content_fetcher as content

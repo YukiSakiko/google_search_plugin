@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import time
 from typing import TYPE_CHECKING
+import time
 
 if TYPE_CHECKING:
     from ..search_engines.base import SearchResult

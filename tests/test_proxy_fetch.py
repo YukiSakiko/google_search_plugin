@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from unittest.mock import patch
 import asyncio
 import contextlib
 import ssl
 import tempfile
 import unittest
-from datetime import UTC, datetime, timedelta
-from pathlib import Path
-from unittest.mock import patch
 
 import aiohttp
+
 from plugins.google_search_plugin.pipelines import public_fetch as public
 
 try:

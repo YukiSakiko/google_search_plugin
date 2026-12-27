@@ -7,6 +7,8 @@ from unittest.mock import patch
 import os
 import unittest
 
+from provider_http import response_context, session_context
+
 from plugins.google_search_plugin.config import EnginesSection, SearchBackendSection
 from plugins.google_search_plugin.pipelines.engine_chain import EngineChain
 from plugins.google_search_plugin.pipelines.image_search_pipeline import ImageSearchPipeline
@@ -14,7 +16,6 @@ from plugins.google_search_plugin.plugin import GoogleSearchPlugin
 from plugins.google_search_plugin.search_engines.api_base import JsonApiEngine
 from plugins.google_search_plugin.search_engines.base import load_api_keys
 from plugins.google_search_plugin.search_engines.registry import ENGINE_SPECS, EngineRegistry
-from provider_http import response_context, session_context
 
 _CLIENTS = {name: client for name, spec in ENGINE_SPECS.items() if issubclass(client := spec.load(), JsonApiEngine)}
 _PROVIDERS = {ENGINE_SPECS[name].module for name in _CLIENTS}
