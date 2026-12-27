@@ -62,7 +62,8 @@ def tidy_text(text: str) -> str:
     """规范化标题和摘要中的空白，保留直接返回给 Planner 的原始正文。"""
     if not isinstance(text, str) or not text:
         return ""
-    text = unicodedata.normalize("NFC", text).replace("\u200b", " ").replace("\u2060", " ")
+    if not text.isascii():
+        text = unicodedata.normalize("NFC", text).replace("\u200b", " ").replace("\u2060", " ")
     return " ".join(text.split())
 
 
