@@ -6,6 +6,16 @@ from typing import Any
 
 from ..core.urls import is_http_url, normalize_url
 
+IMAGE_CANDIDATE_BATCH_SIZE = 8
+
+
+def image_candidate_limit(web_limit: int, requested: int | None = None) -> int:
+    """图片下载需要备用链接，网页条数较少时仍允许取满一批候选。"""
+    maximum = min(100, max(IMAGE_CANDIDATE_BATCH_SIZE, web_limit))
+    if requested is None:
+        return maximum
+    return min(requested if requested > 0 else web_limit, maximum)
+
 
 def load_api_keys(config: dict[str, Any]) -> list[str]:
     """仅读取配置中的密钥，去除空项、首尾空白和重复值。"""

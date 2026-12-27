@@ -14,7 +14,7 @@ from lxml import etree
 
 from ..core.html import parse_html
 from ..core.urls import decode_bing_redirect
-from .base import SearchResult, tidy_text
+from .base import SearchResult, image_candidate_limit, tidy_text
 from .html_base import HtmlSearchEngine, HtmlStatusError, css_class, image_url
 
 logger = logging.getLogger(__name__)
@@ -167,7 +167,7 @@ class BingEngine(HtmlSearchEngine):
     async def search_images(self, query: str, num_results: int) -> list[dict[str, str]]:
         if not query.strip():
             return []
-        limit = self._limit(num_results)
+        limit = image_candidate_limit(self.max_results, num_results)
         params = urlencode({"q": query, "first": 1, "count": limit, "cw": 1177, "ch": 826, "FORM": "HDRSC2"})
         try:
             async with asyncio.timeout(self.TIMEOUT):

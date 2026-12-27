@@ -10,7 +10,7 @@ from typing import Any
 from ..core.http import session_scope
 from ..core.urls import is_http_url
 from .api_base import JsonApiEngine, as_rows, as_text
-from .base import SearchResult, tidy_text
+from .base import SearchResult, image_candidate_limit, tidy_text
 
 
 def _first_snippet(value: Any) -> str:
@@ -149,7 +149,7 @@ class YouImagesEngine(JsonApiEngine):
         query = as_text(query)
         if not query:
             return []
-        limit = self._limit(num_results)
+        limit = image_candidate_limit(self.max_results, num_results)
         data = await self._request_json(self.BASE_URL + self.IMAGES_ENDPOINT, params={"q": query})
         images = data.get("images") if isinstance(data, dict) else None
         if not isinstance(images, dict):

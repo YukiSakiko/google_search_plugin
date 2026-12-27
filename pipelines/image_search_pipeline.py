@@ -15,6 +15,7 @@ from ..core.cache import AsyncTTLCache
 from ..core.image_media import encode_image
 from ..core.urls import is_http_url
 from ..core.workers import run_worker
+from ..search_engines.base import IMAGE_CANDIDATE_BATCH_SIZE, image_candidate_limit
 from .engine_chain import EngineChain
 from .public_fetch import MAX_IMAGE_BYTES, fetch_public_resource
 
@@ -30,7 +31,6 @@ ImageResult = tuple[ImageSearchStatus, str | None, str | None, str]
 _IMAGE_ENGINES = ("you_images", "bing", "sogou", "duckduckgo")
 _REPEAT_WINDOW = 30 * 60
 _SEARCH_BUDGET = 28
-_MAX_TRIALS_PER_ENGINE = 8
 
 
 class ImageSearchPipeline:
@@ -104,7 +104,7 @@ class ImageSearchPipeline:
                     continue
                 random.shuffle(candidates)
                 tried_download = True
-                selected = candidates[:_MAX_TRIALS_PER_ENGINE]
+                selected = candidates[:IMAGE_CANDIDATE_BATCH_SIZE]
                 attempted.update(selected)
                 result = await self._race(selected)
                 if result is None:
@@ -122,8 +122,7 @@ class ImageSearchPipeline:
         return ("no_unique" if had_results else "no_results"), None, None, ""
 
     async def _load_candidates(self, name: str, query: str) -> tuple[str, ...]:
-        # 网页条数很小时，仍留足候选，避免前几张原图失效就用尽搜索结果。
-        limit = max(_MAX_TRIALS_PER_ENGINE, self._backend.max_results)
+        limit = image_candidate_limit(self._backend.max_results)
         try:
             engine = self._chain.get_engine(name)
             if name == "you_images" and not engine.has_api_keys():

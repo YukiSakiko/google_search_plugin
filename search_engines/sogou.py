@@ -15,7 +15,7 @@ from lxml import etree
 
 from ..core.html import parse_html
 from ..core.urls import normalize_url
-from .base import SearchResult, tidy_text
+from .base import SearchResult, image_candidate_limit, tidy_text
 from .html_base import HtmlSearchEngine, HtmlStatusError, css_class, image_url
 
 logger = logging.getLogger(__name__)
@@ -161,7 +161,7 @@ class SogouEngine(HtmlSearchEngine):
         params = urlencode(
             {"query": query.strip(), "mode": 1, "start": 0, "reqType": "ajax", "reqFrom": "result", "tn": 0}
         )
-        limit = self._limit(num_results)
+        limit = image_candidate_limit(self.max_results, num_results)
         try:
             async with asyncio.timeout(self.TIMEOUT):
                 body = await self._get_html(f"{self.IMAGE_BASE_URL}/pics?{params}")

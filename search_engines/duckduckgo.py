@@ -8,7 +8,7 @@ from typing import Any
 
 from ..core.urls import is_http_url
 from ..core.workers import run_worker
-from .base import BaseSearchEngine, SearchResult, tidy_text
+from .base import BaseSearchEngine, SearchResult, image_candidate_limit, tidy_text
 
 logger = logging.getLogger(__name__)
 
@@ -78,7 +78,7 @@ class DuckDuckGoEngine(BaseSearchEngine):
         return results
 
     async def search_images(self, query: str, num_results: int) -> list[dict[str, str]]:
-        limit = self._limit(num_results)
+        limit = image_candidate_limit(self.max_results, num_results)
         results = []
         seen = set()
         for row in await self._search(query, limit, images=True):
