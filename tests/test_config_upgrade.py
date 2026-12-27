@@ -15,7 +15,7 @@ import unittest
 
 import tomlkit
 
-from plugins.google_search_plugin.config import ENGINE_LABELS
+from plugins.google_search_plugin.config import ENGINE_LABELS, LEGACY_ENGINE_ORDER
 from plugins.google_search_plugin.plugin import GoogleSearchPlugin
 
 # Import the real Runner without initializing the host's global file logging.
@@ -168,10 +168,33 @@ class RunnerConfigUpgradeTests(unittest.TestCase):
                 self.write_fixture(raw)
                 normalized = self.runner._apply_plugin_config(self.meta)
                 self.assertEqual(self.read_persisted_config(), normalized)
-                self.assertEqual(normalized["plugin"]["config_version"], "4.7.0")
+                self.assertEqual(
+                    normalized["plugin"]["config_version"], self.plugin.build_default_config()["plugin"]["config_version"]
+                )
                 self.assertEqual(normalized["search_backend"], {**raw["search_backend"], "engine_order": expected})
                 self.assertEqual(self.plugin.config.search_backend.engine_ids, previous)
                 self.assertIn("# Preserve this user comment.", self.config_path.read_text(encoding="utf-8"))
+
+    def test_470_upgrade_does_not_enable_parallel_requests_or_trust_proxy_dns(self) -> None:
+        current = self.plugin.build_default_config()
+        before = deepcopy(current)
+        before["plugin"]["config_version"] = "4.7.0"
+        for key in ("parallel_fallback", "strict_proxy_pinning", "prefer_tavily_answer", "max_total_direct_chars"):
+            del before["search_backend"][key]
+        del before["reverse_image"]["parallel_fallback"]
+        before["search_backend"]["engine_order"] = [{"engine": "Webz.io"}, {"engine": "Exa"}]
+        before["engines"]["webz_api_keys"] = ["preserve-this-key"]
+        self.write_fixture(before)
+        upgraded = self.runner._apply_plugin_config(self.meta)
+        self.assertEqual(upgraded, self.read_persisted_config())
+        self.assertEqual(upgraded["search_backend"]["engine_order"], before["search_backend"]["engine_order"])
+        self.assertEqual(upgraded["engines"]["webz_api_keys"], ["preserve-this-key"])
+        self.assertTrue(upgraded["search_backend"]["strict_proxy_pinning"])
+        self.assertFalse(upgraded["search_backend"]["parallel_fallback"])
+        self.assertFalse(upgraded["reverse_image"]["parallel_fallback"])
+        self.assertFalse(upgraded["search_backend"]["prefer_tavily_answer"])
+        self.assertEqual(upgraded["search_backend"]["max_total_direct_chars"], 24_000)
+        self.assertIn("# Preserve this user comment.", self.config_path.read_text(encoding="utf-8"))
 
     def test_old_runner_rebuild_preserves_missing_and_explicit_orders(self) -> None:
         defaults = self.plugin.build_default_config()
@@ -219,8 +242,7 @@ class RunnerConfigUpgradeTests(unittest.TestCase):
         self.assertEqual(persisted["plugin"]["config_version"], current_metadata["config_version"])
         self.assertEqual(persisted["plugin"]["version"], current_metadata["version"])
         self.assertFalse(persisted["plugin"]["enabled"])
-        old_order = "deepseek tavily webz anysearch exa keenable you you_news google bing duckduckgo sogou".split()
-        expected_ids = [default_engine, *(engine for engine in old_order if engine != default_engine)]
+        expected_ids = [default_engine, *(engine for engine in LEGACY_ENGINE_ORDER if engine != default_engine)]
         expected_order = [{"engine": ENGINE_LABELS[engine]} for engine in expected_ids]
         self.assertEqual(persisted["search_backend"], {**raw["search_backend"], "engine_order": expected_order})
         for section in raw.keys() - {"plugin", "search_backend", "engines"}:

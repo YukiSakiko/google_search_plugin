@@ -126,8 +126,12 @@ _SECTIONS = {
         "调整超时、单页正文长度和特殊站点抓取；通常无需修改。",
         {
             "timeout": "搜索请求超时（秒）",
+            "parallel_fallback": "同时尝试备用免费引擎",
+            "strict_proxy_pinning": "使用代理时在本机校验公网地址",
             "content_timeout": "正文抓取超时（秒）",
             "max_content_length": "单页正文上限（字符）",
+            "max_total_direct_chars": "直返结果总长度（字符）",
+            "prefer_tavily_answer": "直接使用 Tavily 的答案",
             "zhihu_cookies": "知乎 Cookie",
             "user_agents": "User-Agent 列表",
         },
@@ -272,6 +276,7 @@ _SECTIONS = {
             "google_lens_overview_wait_seconds": "等待 Google AI 概览（秒）",
             "yandex_enabled": "启用 Yandex 识图",
             "bing_enabled": "启用 Bing 视觉搜索",
+            "parallel_fallback": "允许多家服务同时识图",
             "max_results": "以图搜图结果数量",
             "fetch_content": "额外抓取关联网页正文",
             "cache_ttl_seconds": "同图缓存时长（秒）",
@@ -326,11 +331,11 @@ _HINTS = {
     ),
     "search_backend.max_results": (
         "每次网页搜索期望返回的条数。Keenable 最多返回 50 条，Webz.io 最多返回 100 条，实际结果可能更少。"
-        "这两个引擎都会保留完整片段；想减少返回内容，可调低条数。"
+        "这两个引擎优先保留完整片段，受直返结果总长度限制。"
     ),
     "search_backend.fetch_content": "搜索后额外抓取网页正文。关闭可减少请求和延迟，不影响引擎自带的内容或答案。",
     "search_backend.proxy": "可填写 HTTP 或 HTTPS 代理。留空时插件不指定代理，DDGS 可能使用自己的代理设置。网页和图片下载都会检查目标是否为公网地址。",
-    "search_backend.timeout": "单个引擎的超时秒数。轮换密钥共用这段时间，整个引擎链最多等待设置值的两倍，最长 45 秒。",
+    "search_backend.timeout": "单个引擎的超时秒数。轮换密钥共用这段时间。普通搜索最多等待设置值的两倍，最长 45 秒。DeepSeek 联网生成单独计时。",
     "search_backend.max_content_length": "单页正文及 AnySearch/Exa 直返片段的字符上限。填 0 保留完整直返片段，网页最多提取五万字。DeepSeek 生成的答案不受此设置影响。",
     "models.model_name": "搜索结果总结使用的宿主模型任务，通常保持 replyer；具体模型由麦麦对应任务的配置决定。",
     "models.temperature": "本地搜索总结的生成温度；不影响 DeepSeek 服务端直接生成的答案。",

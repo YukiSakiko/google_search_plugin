@@ -7,6 +7,7 @@
 import json
 from collections.abc import Mapping
 from datetime import datetime
+from functools import cached_property
 from pathlib import Path
 from urllib.parse import urlsplit
 from typing import Literal, cast
@@ -39,7 +40,7 @@ class PluginSection(PluginConfigBase):
 
     name: str = Field(default="google_search", description="插件名称")
     version: str = Field(default=PLUGIN_VERSION, description="插件版本")
-    config_version: str = Field(default="4.7.0", description="配置版本(Runner 用于兼容性校验)")
+    config_version: str = Field(default="4.8.0", description="配置版本(Runner 用于兼容性校验)")
     enabled: bool = Field(default=True, description="是否启用插件")
 
     @field_validator("version")
@@ -121,14 +122,30 @@ class SearchBackendSection(PluginConfigBase):
     )
     max_results: int = Field(default=15, ge=1, le=100, description="默认返回结果数量")
     timeout: int = Field(default=20, ge=1, le=120, description="搜索超时时间(秒)")
+    parallel_fallback: bool = Field(
+        default=False,
+        description="免费网页或图片搜索等待 2 秒仍未完成时，可同时请求下一家免费引擎。开启会向多家服务发送同一个搜索词。",
+    )
     proxy: str = Field(
         default="",
         description="HTTP/HTTPS 代理地址，例如 http://127.0.0.1:7890。留空表示插件不指定代理。",
+    )
+    strict_proxy_pinning: bool = Field(
+        default=True,
+        description="使用代理时先在本机解析并检查公网地址。仅在可信代理使用模拟 IP 且能阻止内网访问时关闭，由代理解析域名。",
+    )
+    prefer_tavily_answer: bool = Field(
+        default=False,
+        description="Tavily 已返回答案和来源时，直接使用该答案，省去本地模型总结。没有答案时仍由本地模型总结。",
     )
     fetch_content: bool = Field(default=True, description="是否抓取网页内容")
     content_timeout: int = Field(default=10, ge=1, le=60, description="内容抓取超时(秒)")
     max_content_length: int = Field(
         default=3000, ge=0, le=50_000, description="单条正文长度。0 表示保留直返片段，抓取网页最多提取五万字。"
+    )
+    max_total_direct_chars: int = Field(
+        default=24_000, ge=0, le=2_000_000,
+        description="直接返回给麦麦的搜索片段总长度，含标题和链接。优先保留排名靠前的完整结果。填 0 不限制总长度。",
     )
     zhihu_cookies: str = Field(
         default="",
@@ -359,16 +376,25 @@ class EnginesSection(PluginConfigBase):
 
     @field_validator("anysearch_params")
     @classmethod
-    def validate_anysearch_params(cls, value: str) -> str:
-        value = value.strip()
-        if value:
-            try:
-                params = json.loads(value)
-            except ValueError:
-                raise ValueError("AnySearch 标签参数必须是合法 JSON 对象") from None
-            if not isinstance(params, dict):
-                raise ValueError("AnySearch 标签参数必须是 JSON 对象")
-        return value
+    def clean_anysearch_params(cls, value: str) -> str:
+        return value.strip()
+
+    @cached_property
+    def anysearch_params_dict(self) -> dict:
+        """保留 TOML 可编辑的原始字符串，在同一配置快照中复用校验时解析的对象。"""
+        try:
+            params = json.loads(self.anysearch_params) if self.anysearch_params else {}
+        except (ValueError, RecursionError):
+            raise ValueError("AnySearch 标签参数必须是合法 JSON 对象") from None
+        if not isinstance(params, dict):
+            raise ValueError("AnySearch 标签参数必须是 JSON 对象")
+        return params
+
+    @model_validator(mode="after")
+    def validate_anysearch_params(self) -> "EnginesSection":
+        if self.anysearch_params:
+            _ = self.anysearch_params_dict
+        return self
 
     @field_validator(
         "exa_include_domains",
@@ -537,6 +563,10 @@ class ReverseImageSection(PluginConfigBase):
     bing_enabled: bool = Field(
         default=True,
         description="使用必应识图查找相似图片和来源，无需本机浏览器或登录。",
+    )
+    parallel_fallback: bool = Field(
+        default=False,
+        description="允许多家识图服务同时处理同一张图片。公开链接可同时交给 Yandex 和必应，Lens 等待过久时可提前请求 Yandex。",
     )
     max_results: int = Field(
         default=8,
