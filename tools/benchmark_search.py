@@ -34,6 +34,8 @@ def main():
     if Path(config.__file__).resolve().parent != root:
         raise RuntimeError("载入的插件与指定快照不一致")
     args.legacy = not (root / "core" / "cache.py").exists()
+    if args.legacy and args.suite in {"faults", "soak"}:
+        parser.error("该快照尚无共享缓存、连接池及热重载接口，请使用 4.3.1 或更高版本运行此套件")
     if args.suite in ("batch", "batch-server", "media"):
         run = getattr(import_module("benchmarks.latency"), args.suite.split("-")[0])
     else:

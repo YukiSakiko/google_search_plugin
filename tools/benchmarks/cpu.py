@@ -18,21 +18,21 @@ from . import measure
 
 
 def _eviction(args):
+    from plugins.google_search_plugin.translators.nbnhhsh import NbnhhshTranslator
+
+    store = NbnhhshTranslator({})
     sequence = count()
     if args.legacy:
         from plugins.google_search_plugin.translators.base import TranslationResult
-        from plugins.google_search_plugin.translators.nbnhhsh import NbnhhshTranslator
 
-        store = NbnhhshTranslator({})
         values = [TranslationResult(str(i), ["ok"], "test") for i in range(1001 + args.warmup + args.samples)]
 
         def insert():
             store._save_to_cache(values[next(sequence)])
 
     else:
-        from plugins.google_search_plugin.core.cache import AsyncTTLCache
-
-        cache = AsyncTTLCache(maxsize=1000, ttl=3600)
+        # 直接使用生产翻译缓存，包含每条结果的权重计算。
+        cache = store._cache
         keys = [str(i) for i in range(1001 + args.warmup + args.samples)]
 
         def insert():

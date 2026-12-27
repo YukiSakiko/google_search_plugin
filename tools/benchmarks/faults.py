@@ -153,6 +153,19 @@ async def run(args):
                         requests.clear()
                         assert not await other.search("again", 1)
                         results["cooling_key_calls"] = len(requests)
+                from plugins.google_search_plugin.config import EnginesSection, SearchBackendSection
+                from plugins.google_search_plugin.pipelines.engine_chain import EngineChain
+
+                chain = EngineChain(
+                    EnginesSection(exa_enabled=True, exa_api_keys=["valid"]),
+                    SearchBackendSection(engine_order=["exa"], timeout=2),
+                    transport=transport,
+                )
+                for _ in range(2):
+                    await chain.search_with_fallback("503", 1)
+                requests.clear()
+                await chain.search_with_fallback("503", 1)
+                results["open_circuit_calls"] = len(requests)
             try:
                 await read("gzip")
             except ResponseTooLarge:
