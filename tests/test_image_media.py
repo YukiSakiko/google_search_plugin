@@ -18,6 +18,17 @@ def render_image(fmt="PNG", size=(64, 64), mode="RGB", **opts):
 
 
 class ImageMediaTests(unittest.TestCase):
+    def test_standard_and_native_base64_use_the_same_strict_format(self):
+        original = render_image("PNG")
+        expected = base64.b64encode(original).decode("ascii")
+        for codec in (None, media.pybase64):
+            with self.subTest(codec=codec), patch.object(media, "pybase64", codec):
+                self.assertEqual(media.decode_base64(expected), original)
+                self.assertEqual(media.encode_image(original), (expected, "image/png"))
+                for invalid in ("AB!D", "AQ==AAAA", "非ASCII"):
+                    with self.assertRaises(ValueError):
+                        media.decode_base64(invalid)
+
     def test_small_images_keep_their_format_and_original_bytes(self):
         for fmt in ("JPEG", "PNG", "GIF", "WEBP", "BMP"):
             with self.subTest(fmt=fmt):

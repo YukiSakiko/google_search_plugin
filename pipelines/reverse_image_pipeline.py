@@ -12,12 +12,10 @@ from __future__ import annotations
 from collections.abc import Awaitable
 from contextvars import ContextVar
 from dataclasses import replace
-from io import BytesIO
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 from urllib.parse import urlsplit
 import asyncio
-import base64
 import binascii
 import logging
 import random
@@ -25,7 +23,7 @@ import time
 
 from ..core.cache import AsyncTTLCache
 from ..core.google_common import normalize_google_language
-from ..core.image_media import prepare_upload
+from ..core.image_media import decode_base64, prepare_upload
 from ..core.workers import run_worker
 from ..search_engines.reverse_image import (
     BingVisualEngine,
@@ -53,7 +51,6 @@ _URL_CACHE_MAX_SECONDS = 60
 _LENS_RETRIES = (60, 120, 240, 480, 600)
 _BING_RETRIES = (15, *_LENS_RETRIES)
 _DEFAULT_PROFILE_DIR = Path(__file__).resolve().parent.parent / ".google_lens_profile"
-_DECODE_CHUNK = 128 * 1024
 
 
 class _CacheEntry(NamedTuple):
@@ -96,19 +93,7 @@ def _decode_image(data: str) -> bytes:
     if not data or len(data) > (MAX_IMAGE_BYTES + 2) // 3 * 4:
         raise ValueError("图片为空或超过 15 MiB")
     try:
-        if len(data) <= _DECODE_CHUNK:
-            return base64.b64decode(data, validate=True)
-        # CPython 的 base64 解码长时间持有 GIL。分段让出执行权，不复制整条 ASCII 字符串。
-        with BytesIO() as decoded:
-            for start in range(0, len(data), _DECODE_CHUNK):
-                end = start + _DECODE_CHUNK
-                block = base64.b64decode(data[start:end], validate=True)
-                if end < len(data) and len(block) != _DECODE_CHUNK // 4 * 3:
-                    raise ValueError("填充符只能出现在末尾")
-                decoded.write(block)
-                if end < len(data):
-                    time.sleep(0)
-            return decoded.getvalue()
+        return decode_base64(data)
     except (binascii.Error, ValueError):
         pass
     raise ValueError("图片数据无效") from None

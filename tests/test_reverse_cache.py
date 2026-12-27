@@ -14,10 +14,10 @@ PNG = base64.b64decode(B64)
 
 
 class ReverseCacheTests(unittest.IsolatedAsyncioTestCase):
-    def test_large_decode_is_chunked_without_accepting_internal_padding(self):
-        decoded = base64.b64decode("ABCD" * (reverse._DECODE_CHUNK // 4 + 8))
+    def test_large_decode_rejects_internal_padding(self):
+        decoded = base64.b64decode("ABCD" * (32768 + 8))
         self.assertEqual(reverse._decode_image(base64.b64encode(decoded).decode()), decoded)
-        invalid = "ABCD" * (reverse._DECODE_CHUNK // 4 - 1) + "AQ==AAAA"
+        invalid = "ABCD" * (32768 - 1) + "AQ==AAAA"
         with self.assertRaisesRegex(ValueError, "图片数据无效"):
             reverse._decode_image(invalid)
 

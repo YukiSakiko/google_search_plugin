@@ -11,11 +11,22 @@ import zlib
 
 from PIL import Image, ImageOps
 
+try:
+    import pybase64
+except ImportError:
+    pybase64 = None
+
 _MAX_PIXELS = 64_000_000
 _UPLOAD_EDGE = 1280
 _UPLOAD_BYTES = 256_000
 _JPEG_TARGET = 250_000
 _AVIF_BRANDS = (b"avif", b"avis")
+
+
+def decode_base64(data: str) -> bytes:
+    """大图优先使用释放 GIL 的原生解码。旧安装未同步依赖时仍严格校验输入。"""
+    decoder = pybase64 if pybase64 is not None else base64
+    return decoder.b64decode(data, validate=True)
 
 
 def compute_image_hash(image_bytes: bytes) -> str:
@@ -113,4 +124,6 @@ def prepare_upload(data: bytes) -> bytes:
 def encode_image(data: bytes) -> tuple[str, str]:
     """给 Maisaka 返回原始字节，避免重编码破坏透明度或动画。"""
     mime = verify_image_data(data)
+    if pybase64 is not None:
+        return pybase64.b64encode_as_string(data), mime
     return base64.b64encode(data).decode("ascii"), mime
