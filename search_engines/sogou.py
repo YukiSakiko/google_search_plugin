@@ -23,7 +23,6 @@ _BASE = "https://www.sogou.com"
 _LINK_HOSTS = frozenset({"sogou.com", "www.sogou.com", "m.sogou.com"})
 _REDIRECT_TIMEOUT = 3.0
 _CONTAINER = re.compile(r"""<div\s+class=['"](?:vrwrap|rb)(?:\s|['"])""")
-_EARLY_RESULT = re.compile(r"\b(?:vrwrap|rb)\b")
 _CARDS = etree.XPath(f"//div[@class][{css_class('vrwrap')} or {css_class('rb')}]")
 _TITLE = etree.XPath("(.//h3//a[@href])[1]")
 _SNIPPET = etree.XPath(f"(.//div[{css_class('fz-mid')} and {css_class('p')}] | .//*[{css_class('txt-box')}]//p)[1]")
@@ -61,7 +60,7 @@ class SogouEngine(HtmlSearchEngine):
 
     @staticmethod
     def _parse_page_results(html: str, limit: int) -> tuple[list[SearchResult], list[tuple[SearchResult, str]]]:
-        root = parse_html(result_section(html, _CONTAINER, _EARLY_RESULT))
+        root = parse_html(result_section(html, _CONTAINER, "vrwrap", "rb"))
         if root is None:
             return [], []
         results = []

@@ -39,7 +39,6 @@ _SNIPPET = etree.XPath(
 )
 _REDIRECTS = etree.XPath("//a[contains(@href, '/url?') and not(.//h3)]/@href")
 _CONTAINER = re.compile(r"""<div\s+class=['"]Gx5Zad(?:\s|['"])""")
-_EARLY_RESULT = re.compile(r"<h3\b|/url\?", re.IGNORECASE)
 _INTERNAL_SUFFIXES = tuple(f".{domain}" for domain in GOOGLE_INTERNAL_HOSTS)
 
 
@@ -151,7 +150,7 @@ class GoogleEngine(HtmlSearchEngine):
 
     @classmethod
     def _parse(cls, html: str, limit: int) -> tuple[list[SearchResult], bool]:
-        root = parse_html(result_section(html, _CONTAINER, _EARLY_RESULT))
+        root = parse_html(result_section(html, _CONTAINER, "<h3", "<H3", "/url?"))
         if root is None:
             return [], False
         results = []

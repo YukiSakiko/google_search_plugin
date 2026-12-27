@@ -30,7 +30,6 @@ _STOPWORDS_EN = frozenset(_ENGLISH_WORDS.split())
 _STOPWORDS_ZH = frozenset(_CHINESE_WORDS.split())
 _CJK = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
 _CONTAINER = re.compile(r"""<ol\s+id=['"]b_results['"]|<(?:li|div)\s+class=['"]b_algo(?:\s|['"])""")
-_EARLY_RESULT = re.compile("b_algo")
 _CARDS = etree.XPath(f"//*[@class][{css_class('b_algo')}]")
 _TITLE = etree.XPath("(.//h2//a[@href] | .//h3//a[@href])[1]")
 _CAPTION = etree.XPath(f"(.//*[{css_class('b_caption')}]//p)[1]")
@@ -108,7 +107,7 @@ class BingEngine(HtmlSearchEngine):
 
     @classmethod
     def _parse_page_results(cls, html: str, keywords: list[str], limit: int) -> list[SearchResult]:
-        root = parse_html(result_section(html, _CONTAINER, _EARLY_RESULT))
+        root = parse_html(result_section(html, _CONTAINER, "b_algo"))
         if root is None:
             return []
         results = []
