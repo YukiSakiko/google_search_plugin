@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from importlib.util import find_spec
 import asyncio
 import tempfile
 import time
@@ -102,6 +103,7 @@ class LensLifecycleTests(unittest.IsolatedAsyncioTestCase):
         await stop
         ctx.close.assert_awaited_once()
 
+    @unittest.skipUnless(find_spec("playwright"), "未安装 Playwright")
     async def test_cancelled_driver_start_releases_its_own_handle(self) -> None:
         lens = GoogleLensReverseEngine()
         driver = SimpleNamespace(stop=AsyncMock())

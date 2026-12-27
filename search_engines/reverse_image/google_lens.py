@@ -123,9 +123,66 @@ _AIO_NOISE_LINES = frozenset(
         "关于此回答",
     }
 )
+_SNAPSHOT_OPTIONS = {
+    "labels": sorted(_AIO_LABELS),
+    "noise": sorted(_AIO_NOISE_LINES),
+    "internalHosts": list(GOOGLE_INTERNAL_HOSTS),
+}
+_STABLE_SECONDS = 0.35
+
+
+class _ResultRequests:
+    """在导航之前监听请求。结果页可能已显示链接，但概览数据仍在下载。"""
+
+    def __init__(self) -> None:
+        self._pending: set[Any] = set()
+        self._idle = asyncio.Event()
+        self._idle.set()
+        self._last_change = 0.0
+
+    def _start(self, request: Any) -> None:
+        if request.resource_type not in {"xhr", "fetch"}:
+            return
+        path = urlparse(request.url).path
+        if not any(part in path for part in ("/async/", "/search", "batchexecute", "/lens", "/aio")):
+            return
+        self._pending.add(request)
+        self._idle.clear()
+        self._last_change = time.monotonic()
+
+    def _finish(self, request: Any) -> None:
+        if request in self._pending:
+            self._pending.remove(request)
+            self._last_change = time.monotonic()
+            if not self._pending:
+                self._idle.set()
+
+    @contextmanager
+    def watch(self, page: Any) -> Iterator[None]:
+        handlers = {
+            "request": self._start,
+            "response": lambda response: self._start(response.request),
+            "requestfinished": self._finish,
+            "requestfailed": self._finish,
+        }
+        for name, callback in handlers.items():
+            page.on(name, callback)
+        try:
+            yield
+        finally:
+            for name, callback in handlers.items():
+                page.remove_listener(name, callback)
+
+    @property
+    def quiet(self) -> bool:
+        return self._idle.is_set() and time.monotonic() - self._last_change >= _STABLE_SECONDS
+
+    async def wait_until_idle(self, deadline: float) -> None:
+        async with asyncio.timeout(max(0, deadline - time.monotonic())):
+            await self._idle.wait()
 
 # 返回同一次 DOM 读取中得到的概览和外链，避免等待结束时组件已经被替换。
-_LENS_RESULT_SNAPSHOT = r"""({limit, overviewOnly, labels, noise, internalHosts}) => {
+_LENS_RESULT_SNAPSHOT = r"""({limit, labels, noise, internalHosts}) => {
     const norm = s => (s || '').replace(/\s+/g, ' ').replace(/\u2060/g, '').trim();
     const visible = e => {
         if (e.closest('[hidden], [aria-hidden="true"]')) return false;
@@ -137,7 +194,7 @@ _LENS_RESULT_SNAPSHOT = r"""({limit, overviewOnly, labels, noise, internalHosts}
         const text = norm(s).replace(/[.。…]+$/, '');
         return text && !noise.includes(text) && !/^\+\d+$/.test(text);
     };
-    let aio = '', source = '';
+    let aio = '', source = '', pending = false;
     const blocks = document.querySelectorAll('[data-scope-id="turn"], ' +
         ':is(section, [role="region"]):is([aria-label], [aria-labelledby])');
     for (const block of blocks) {
@@ -148,7 +205,9 @@ _LENS_RESULT_SNAPSHOT = r"""({limit, overviewOnly, labels, noise, internalHosts}
                 norm(block.getAttribute('aria-label'));
             if (!labels.includes(label)) continue;
         }
-        if (!visible(block) || block.closest('[aria-busy="true"]')) continue;
+        if (!visible(block)) continue;
+        pending = true;
+        if (block.closest('[aria-busy="true"]')) continue;
         // 标题、按钮和引用链接都可能先于正文出现。
         const nodes = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
         let found = false;
@@ -162,11 +221,9 @@ _LENS_RESULT_SNAPSHOT = r"""({limit, overviewOnly, labels, noise, internalHosts}
             }
         }
         if (!found) continue;
-        aio = (block.innerText || '').split('\n').filter(meaningful).join('\n');
+        aio = block.innerText || '';
         if (aio) { source = turn ? 'turn' : 'labelled-region'; break; }
     }
-    if (overviewOnly && !aio) return null;
-
     const links = [], seen = new Set();
     for (const a of document.querySelectorAll('a[href^="http"]')) {
         if (internalHosts.some(host => a.hostname === host || a.hostname.endsWith('.' + host))) continue;
@@ -177,8 +234,46 @@ _LENS_RESULT_SNAPSHOT = r"""({limit, overviewOnly, labels, noise, internalHosts}
         links.push({title: title.slice(0, 180), url: a.href});
         if (links.length >= limit * 3) break;
     }
-    return aio || links.length ? {aio, source, links} : null;
+    const busy = pending || Array.from(document.querySelectorAll('[aria-busy="true"]')).some(visible);
+    return {aio, source, links, busy};
 }"""
+
+# DOM 变化合并到下一帧读取。链接和标题保持稳定且无概览占位时才可提前结束。
+_WAIT_FOR_RESULT = r"""options => new Promise(resolve => {
+    const snapshot = """ + _LENS_RESULT_SNAPSHOT + r""";
+    let timer, frame, lastLinks = '', since = 0;
+    const finish = result => {
+        observer.disconnect();
+        clearTimeout(timer);
+        clearTimeout(deadline);
+        cancelAnimationFrame(frame);
+        resolve(result);
+    };
+    const inspect = () => {
+        frame = 0;
+        const result = snapshot(options);
+        if (result.aio || (!options.overviewOnly && result.links.length)) return finish(result);
+        if (!options.overviewOnly) return;
+        clearTimeout(timer);
+        if (!result.links.length || result.busy) { lastLinks = ''; return; }
+        const signature = JSON.stringify(result.links);
+        const now = performance.now();
+        if (signature !== lastLinks) { since = now; lastLinks = signature; }
+        const remaining = options.stableMs - (now - since);
+        if (remaining <= 0) return finish(result);
+        timer = setTimeout(inspect, Math.ceil(remaining));
+    };
+    const observer = new MutationObserver(() => {
+        if (!frame) frame = requestAnimationFrame(inspect);
+    });
+    observer.observe(document.documentElement, {
+        childList: true, subtree: true, characterData: true, attributes: true,
+        attributeFilter: ['href', 'aria-busy', 'aria-hidden', 'hidden', 'style', 'class', 'aria-label',
+                          'aria-labelledby', 'data-scope-id']
+    });
+    const deadline = setTimeout(() => finish(snapshot(options)), options.waitMs);
+    inspect();
+})"""
 
 
 def _ensure_hl_param(url: str, hl: str) -> str:
@@ -203,8 +298,9 @@ def _clean_ai_overview_text(raw_text: str) -> str:
         return ""
     cleaned_lines: list[str] = []
     for line in raw_text.splitlines():
-        stripped = " ".join(line.split()).strip().strip("\u2060")
-        if not stripped or stripped in _AIO_NOISE_LINES or _AIO_BADGE_COUNT_RE.match(stripped):
+        stripped = " ".join(line.replace("\u2060", "").split())
+        label = stripped.rstrip(".。…")
+        if not label or label in _AIO_NOISE_LINES or _AIO_BADGE_COUNT_RE.match(label):
             continue
         cleaned_lines.append(stripped)
     return "\n".join(cleaned_lines).strip()
@@ -424,39 +520,47 @@ class GoogleLensReverseEngine:
             or "solvesimplechallenge" in low_html
         )
 
-    async def _extract_from_page(self, page: Any, max_results: int) -> tuple[list[ReverseImageMatch], str]:
+    async def _extract_from_page(
+        self, page: Any, max_results: int, requests: _ResultRequests | None = None,
+    ) -> tuple[list[ReverseImageMatch], str]:
         """从已加载的 Google Lens 结果页提取外链与可选 AI 概览。"""
         from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
         started = time.monotonic()
-        options = {
-            "limit": max(max_results, 5),
-            "labels": sorted(_AIO_LABELS),
-            "noise": sorted(_AIO_NOISE_LINES),
-            "internalHosts": list(GOOGLE_INTERNAL_HOSTS),
-        }
+        options = {**_SNAPSHOT_OPTIONS, "limit": max(max_results, 5), "stableMs": _STABLE_SECONDS * 1000}
 
-        async def wait_for_result(overview_only: bool, seconds: int) -> dict:
+        async def wait_for_result(overview_only: bool, seconds: float) -> dict:
+            timeout_ms = max(1, math.ceil(seconds * 1000))
             try:
                 handle = await page.wait_for_function(
-                    _LENS_RESULT_SNAPSHOT,
-                    arg={**options, "overviewOnly": overview_only},
-                    polling=200,
-                    timeout=seconds * 1000,
+                    _WAIT_FOR_RESULT,
+                    arg={**options, "overviewOnly": overview_only, "waitMs": timeout_ms},
+                    timeout=timeout_ms,
                 )
             except PlaywrightTimeoutError:
                 return {}
             try:
                 return await handle.json_value()
             finally:
-                await handle.dispose()
+                await close_handle(handle, "dispose")
 
         payload = await wait_for_result(False, min(self.timeout, 10))
         if payload.get("links") and not payload.get("aio") and self.overview_wait_seconds:
-            later = await wait_for_result(True, self.overview_wait_seconds)
+            deadline = time.monotonic() + self.overview_wait_seconds
+            remaining = self.overview_wait_seconds
+            while remaining > 0:
+                later = await wait_for_result(True, remaining)
+                if not later or later.get("aio") or requests is None or requests.quiet:
+                    break
+                try:
+                    await requests.wait_until_idle(deadline)
+                except TimeoutError:
+                    later = {}
+                    break
+                remaining = deadline - time.monotonic()
             if not later:
                 # 等概览期间可能陆续出现更多外链，返回页面的最新结果。
-                later = await page.evaluate(_LENS_RESULT_SNAPSHOT, {**options, "overviewOnly": False})
+                later = await page.evaluate(_LENS_RESULT_SNAPSHOT, options)
             if later:
                 payload = {**later, "links": (later.get("links") or []) + payload["links"]}
 
@@ -767,14 +871,16 @@ class GoogleLensReverseEngine:
                 if upload_err or not vsrid_url:
                     return ReverseImageOutput(engine=self.engine, error=upload_err or "上传未拿到结果地址")
 
-                with _measure(timings, "导航"):
-                    page = await self._take_page(context)
-                    await page.goto(vsrid_url, wait_until="domcontentloaded", timeout=self.timeout * 1000)
-                    if self._is_sorry_page(page.url, "") or await page.evaluate(_CHALLENGE_SELECTOR):
-                        return self._challenge()
+                page = await self._take_page(context)
+                requests = _ResultRequests()
+                with requests.watch(page):
+                    with _measure(timings, "导航"):
+                        await page.goto(vsrid_url, wait_until="domcontentloaded", timeout=self.timeout * 1000)
+                        if self._is_sorry_page(page.url, "") or await page.evaluate(_CHALLENGE_SELECTOR):
+                            return self._challenge()
 
-                with _measure(timings, "提取"):
-                    matches, ai_overview = await self._extract_from_page(page, max_results=max_results)
+                    with _measure(timings, "提取"):
+                        matches, ai_overview = await self._extract_from_page(page, max_results, requests)
                 reusable = True
                 return ReverseImageOutput(
                     engine="google_lens",

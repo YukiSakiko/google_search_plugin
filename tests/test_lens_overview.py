@@ -1,14 +1,13 @@
 from __future__ import annotations
 
-import asyncio
-import unittest
+from importlib.util import find_spec
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+import asyncio
+import time
+import unittest
 
-from playwright.async_api import Error as PlaywrightError
-from playwright.async_api import TimeoutError as PlaywrightTimeoutError
-from playwright.async_api import async_playwright
-from plugins.google_search_plugin.search_engines.reverse_image.google_lens import GoogleLensReverseEngine
+from plugins.google_search_plugin.search_engines.reverse_image.google_lens import GoogleLensReverseEngine, _ResultRequests
 
 
 def _snapshot(*urls: str, overview: str = "") -> SimpleNamespace:
@@ -20,6 +19,7 @@ def _snapshot(*urls: str, overview: str = "") -> SimpleNamespace:
     )
 
 
+@unittest.skipUnless(find_spec("playwright"), "未安装 Playwright")
 class LensOverviewTests(unittest.IsolatedAsyncioTestCase):
     async def test_first_overview_finishes_without_waiting_for_links(self) -> None:
         handle = _snapshot(overview="这是一朵玫瑰。")
@@ -41,6 +41,8 @@ class LensOverviewTests(unittest.IsolatedAsyncioTestCase):
                 page.wait_for_function.assert_awaited_once()
 
     async def test_link_starts_an_independent_window_and_refreshes_links_on_timeout(self) -> None:
+        from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+
         first, later = "https://example.org/first", "https://example.org/later"
         for latest, expected in (({"links": [{"title": "Later", "url": later}]}, [later, first]), (None, [first])):
             with self.subTest(expected=expected):
@@ -56,11 +58,16 @@ class LensOverviewTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([c.kwargs["arg"]["overviewOnly"] for c in calls], [False, True])
 
     async def test_empty_page_does_not_start_another_window(self) -> None:
+        from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+
         page = SimpleNamespace(wait_for_function=AsyncMock(side_effect=PlaywrightTimeoutError("timeout")))
         self.assertEqual(await GoogleLensReverseEngine()._extract_from_page(page, 8), ([], ""))
         page.wait_for_function.assert_awaited_once()
 
     async def test_browser_extracts_visible_answer_not_related_pages_or_loading_ui(self) -> None:
+        from playwright.async_api import Error as PlaywrightError
+        from playwright.async_api import async_playwright
+
         async with async_playwright() as pw:
             for channel in (None, "chrome", "msedge"):
                 try:
@@ -97,5 +104,40 @@ class LensOverviewTests(unittest.IsolatedAsyncioTestCase):
                 matches, overview = await GoogleLensReverseEngine(overview_wait_seconds=3)._extract_from_page(page, 8)
                 self.assertEqual(overview, "一只海鸥。")
                 self.assertEqual([item.title for item in matches], ["引用链接"])
+
+                lens = GoogleLensReverseEngine(overview_wait_seconds=6)
+                await page.set_content(
+                    '<a href="https://example.org/original">最初链接</a>'
+                    "<script>setTimeout(() => document.querySelector('a').innerText = '更新链接', 150)</script>"
+                )
+                started = time.monotonic()
+                matches, overview = await asyncio.wait_for(lens._extract_from_page(page, 8), 1.0)
+                self.assertLess(time.monotonic() - started, 1)
+                self.assertEqual((matches[0].title, overview), ("更新链接", ""))
+
+                async def delayed_overview(route):
+                    await asyncio.sleep(0.7)
+                    await route.fulfill(body="延迟概览", headers={"Access-Control-Allow-Origin": "*"})
+
+                await page.route("https://lens-test.invalid/async/aio", delayed_overview)
+                activity = _ResultRequests()
+                with activity.watch(page):
+                    await page.set_content(
+                        '<a href="https://example.org/source">网页来源</a>'
+                        "<script>fetch('https://lens-test.invalid/async/aio').then(r => r.text()).then(text => {"
+                        "const block = document.createElement('div'); block.dataset.scopeId = 'turn';"
+                        "block.innerText = text; document.body.append(block); });</script>"
+                    )
+                    matches, overview = await asyncio.wait_for(lens._extract_from_page(page, 8, activity), 2)
+                self.assertEqual((matches[0].title, overview), ("网页来源", "延迟概览"))
+
+                await page.set_content(
+                    '<a href="https://example.org/source">网页来源</a><div aria-busy="true">仍在加载</div>'
+                )
+                started = time.monotonic()
+                limited = GoogleLensReverseEngine(overview_wait_seconds=1)
+                matches, overview = await asyncio.wait_for(limited._extract_from_page(page, 8), 2)
+                self.assertGreaterEqual(time.monotonic() - started, 0.9)
+                self.assertEqual((matches[0].title, overview), ("网页来源", ""))
             finally:
                 await browser.close()
