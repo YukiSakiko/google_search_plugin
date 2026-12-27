@@ -1,11 +1,56 @@
 import asyncio
 import unittest
+import weakref
 from unittest.mock import AsyncMock, patch
 
 from plugins.google_search_plugin.core.cache import AsyncTTLCache
 
 
 class CacheTests(unittest.IsolatedAsyncioTestCase):
+    async def test_duplicate_waiter_releases_unused_payload_while_leader_runs(self):
+        cache = AsyncTTLCache()
+        gate = asyncio.Event()
+        task = asyncio.create_task(cache.get_or_create("same", gate.wait))
+        await asyncio.sleep(0)
+
+        class Payload:
+            async def load(self):
+                raise AssertionError("duplicate loader ran")
+
+        payload = Payload()
+        ref = weakref.ref(payload)
+        follower = asyncio.create_task(cache.get_or_create("same", payload.load))
+        del payload
+        await asyncio.sleep(0)
+        try:
+            self.assertIsNone(ref())
+        finally:
+            gate.set()
+            await asyncio.gather(task, follower)
+            await cache.aclose()
+
+    def test_expiry_order_is_independent_of_lru_and_index_is_bounded(self):
+        cache = AsyncTTLCache(maxsize=3, ttl=50)
+        with patch("plugins.google_search_plugin.core.cache.time") as clock:
+            clock.monotonic.return_value = 1
+            cache.put("live", "1")
+            cache.put("short", "2", ttl=3)
+            cache.put("refresh", "3", ttl=2)
+            cache.put("refresh", "4", ttl=9)
+            self.assertEqual(cache.get("short"), "2")
+            clock.monotonic.return_value = 5
+            self.assertEqual(len(cache), 2)
+            self.assertEqual(cache.get("refresh"), "4")
+            self.assertEqual(cache.get("live"), "1")
+            for i in range(300):
+                cache.put(i, str(i), ttl=i + 1)
+            self.assertEqual(sum(map(len, cache._expiry.values())), 3)
+            self.assertLessEqual(len(cache._expiry), 3)
+            cache.clear()
+            self.assertFalse(cache._expiry)
+            cache.put("valid", "yes")
+            self.assertEqual(cache.get("valid"), "yes")
+
     async def test_coalesces_success_and_propagates_failure_then_retries(self):
         cache = AsyncTTLCache()
         load = AsyncMock(side_effect=[OSError("temporary"), "ok"])

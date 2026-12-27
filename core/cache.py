@@ -38,7 +38,10 @@ class AsyncTTLCache(Generic[K, V]):
         self._max_weight = max_weight
         self._weigh = weigh
         self._weight = 0
-        self._data: OrderedDict[K, tuple[V, float, int]] = OrderedDict()
+        self._data: OrderedDict[K, tuple[V, float, int, float]] = OrderedDict()
+        # 相同 TTL 的条目按写入顺序到期，读取改变 LRU 顺序但不延长有效期。
+        self._expiry: dict[float, OrderedDict[K, float]] = {}
+        self._next_expiry = float("inf")
         self._epoch = 0
         self._inflight: dict[tuple[int, K], _Flight[V]] = {}
         self._limit = max_inflight
@@ -46,20 +49,43 @@ class AsyncTTLCache(Generic[K, V]):
         self._closed = False
 
     def __len__(self) -> int:
+        self._expire(time.monotonic())
         return len(self._data)
+
+    def _expire(self, now: float) -> None:
+        if now < self._next_expiry:
+            return
+        self._next_expiry = float("inf")
+        for duration, group in tuple(self._expiry.items()):
+            while group:
+                key, expires = next(iter(group.items()))
+                if expires > now:
+                    self._next_expiry = min(self._next_expiry, expires)
+                    break
+                group.popitem(last=False)
+                self._weight -= self._data.pop(key)[2]
+            if not group:
+                del self._expiry[duration]
+
+    def _discard(self, key: K, entry: tuple[V, float, int, float]) -> None:
+        self._weight -= entry[2]
+        group = self._expiry[entry[3]]
+        del group[key]
+        if not group:
+            del self._expiry[entry[3]]
 
     def pop(self, key: K) -> V | None:
         entry = self._data.pop(key, None)
         if entry is None:
             return None
-        self._weight -= entry[2]
+        self._discard(key, entry)
         return entry[0]
 
     def get(self, key: K) -> V | None:
         entry = self._data.get(key)
         if entry is None:
             return None
-        value, expires, _ = entry
+        value, expires, _, _ = entry
         if expires <= time.monotonic():
             self.pop(key)
             return None
@@ -75,16 +101,19 @@ class AsyncTTLCache(Generic[K, V]):
         if self._max_weight is not None and weight > self._max_weight:
             return
         now = time.monotonic()
-        if len(self._data) >= self._maxsize or (
-            self._max_weight is not None and self._weight + weight > self._max_weight
-        ):
-            # 各条目的有效期不同，过期项也可能刚被访问过。
-            for old_key in [k for k, (_, expires, _) in self._data.items() if expires <= now]:
-                self.pop(old_key)
-        self._data[key] = (value, now + duration, weight)
+        if now >= self._next_expiry:
+            self._expire(now)
+        expires = now + duration
+        if expires < self._next_expiry:
+            self._next_expiry = expires
+        group = self._expiry.get(duration)
+        if group is None:
+            group = self._expiry[duration] = OrderedDict()
+        group[key] = expires
+        self._data[key] = (value, expires, weight, duration)
         self._weight += weight
         while len(self._data) > self._maxsize or (self._max_weight is not None and self._weight > self._max_weight):
-            self._weight -= self._data.popitem(last=False)[1][2]
+            self._discard(*self._data.popitem(last=False))
 
     async def get_or_create(
         self,
@@ -103,10 +132,12 @@ class AsyncTTLCache(Generic[K, V]):
             ticket = self._epoch, key
             flight = self._inflight.get(ticket)
             if flight is not None:
+                # 相同图片的其他等待者无需在网络请求期间持有原图或 base64。
+                del factory
                 break
             if len(self._inflight) < self._limit:
 
-                async def load() -> V:
+                async def load(ticket: tuple[int, K] = ticket) -> V:
                     result = await factory()
                     # loader 可能在清理时吞掉取消信号，旧请求此时已让位给同键的新请求。
                     owner = self._inflight.get(ticket)
@@ -144,6 +175,8 @@ class AsyncTTLCache(Generic[K, V]):
         """使已有值失效。在途请求仍可回复原调用方，但不能填回过期结果。"""
         self._epoch += 1
         self._data.clear()
+        self._expiry.clear()
+        self._next_expiry = float("inf")
         self._weight = 0
 
     async def aclose(self) -> None:
