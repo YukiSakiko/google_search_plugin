@@ -24,15 +24,12 @@ import re
 import time
 
 from ...core.google_common import GOOGLE_INTERNAL_HOSTS, GOOGLE_SEARCH_DOMAINS, normalize_google_language
-from ...core.urls import normalize_url
+from ...core.urls import normalize_url, parse_http_url
 from .base import (
+    MatchCollector,
     ReverseImageMatch,
     ReverseImageOutput,
-    deduplicate_matches,
     detect_image_mime_and_ext,
-    extract_domain,
-    is_google_internal_url,
-    normalize_match_url,
     parse_cookie_header,
 )
 from .browser_runtime import (
@@ -564,28 +561,19 @@ class GoogleLensReverseEngine:
             if later:
                 payload = {**later, "links": (later.get("links") or []) + payload["links"]}
 
-        matches: list[ReverseImageMatch] = []
+        collector = MatchCollector(max_results, self.engine)
         for item in payload.get("links") or []:
-            url = normalize_match_url(str(item.get("url") or ""))
-            if not url or is_google_internal_url(url):
-                continue
-            title = str(item.get("title") or "").strip()
-            matches.append(
-                ReverseImageMatch(
-                    title=title,
-                    url=url,
-                    source=extract_domain(url),
-                )
-            )
-        cleaned_matches = deduplicate_matches(matches, max_results)
+            collector.add(parse_http_url(item.get("url")), str(item.get("title") or ""))
+            if collector.full:
+                break
         ai_overview = _clean_ai_overview_text(str(payload.get("aio") or ""))
         logger.info(
             "Google Lens 提取：概览=%s，关联网页=%d，等待 %.2f 秒",
             payload.get("source") if ai_overview else "未读到",
-            len(cleaned_matches),
+            len(collector.matches),
             time.monotonic() - started,
         )
-        return cleaned_matches, ai_overview
+        return collector.matches, ai_overview
 
     def is_login_active(self) -> bool:
         return self._login_state in {"starting", "waiting", "saving"} or bool(

@@ -9,19 +9,11 @@ import re
 
 from lxml import etree
 
-from ...core.html import parse_html
 from ...core.http import ResponseTooLarge
-from ...core.urls import decode_bing_redirect, normalize_url
+from ...core.urls import normalize_url, parse_bing_redirect
 from ...core.workers import run_worker
 from ..html_base import css_class
-from .base import (
-    ReverseImageMatch,
-    ReverseImageOutput,
-    deduplicate_matches,
-    is_bing_internal_url,
-    json_attributes,
-    normalize_match_url,
-)
+from .base import MatchCollector, ReverseImageMatch, ReverseImageOutput, json_attributes
 from .http_base import ChallengeError, HttpReverseImageEngine, ProviderError, check_status
 
 if TYPE_CHECKING:
@@ -30,7 +22,9 @@ if TYPE_CHECKING:
 _BING_SBI_URL = "https://www.bing.com/images/search"
 _MAX_PAGE_BYTES = 4 * 1024 * 1024
 _CHALLENGE = re.compile(r"one last step|verify (?:you are|you're) human|请验证您是人类|验证码", re.IGNORECASE)
-_PANELS = etree.XPath(f"//*[@id='mmwebvsi' or {css_class('acfMmWebVsi')}]")
+_CHALLENGE_IDS = etree.XPath("id('captcha-form challenge-form b_captcha')")
+_PANEL = etree.XPath("id('mmwebvsi')")
+_PANELS = etree.XPath(f"//*[@id='mmwebvsi'] | //*[@class][{css_class('acfMmWebVsi')}]")
 _CARDS = etree.XPath(f".//*[{css_class('iacfmit')}]")
 _TITLE = etree.XPath(f"(.//*[{css_class('iacf_tt')}])[1]")
 _SOURCE = etree.XPath(f"(.//a[{css_class('iacf_dm')}]/@href | .//*[{css_class('iacf_dm')}]//a/@href)[1]")
@@ -85,27 +79,20 @@ class BingVisualEngine(HttpReverseImageEngine):
     @staticmethod
     def parse_sbi_html(html_text: str, max_results: int = 8, *, legacy: bool = True) -> list[ReverseImageMatch]:
         """读取识图面板的来源卡片，兼容旧版 SBI 页面 m 属性中的 JSON。"""
-        if max_results < 1:
+        if max_results < 1 or html_text.count("<") > 120_000:
             return []
-        root = parse_html(html_text)
+        root = etree.HTML(html_text, parser=etree.HTMLParser(no_network=True, remove_comments=True))
         if root is None:
             return []
-        if root.xpath('//*[@id="captcha-form" or @id="challenge-form" or @id="b_captcha"]') or any(
-            _CHALLENGE.search(text) for text in root.xpath("//title/text() | //h1/text()")
+        if _CHALLENGE_IDS(root) or any(
+            _CHALLENGE.search("".join(el.itertext())) for el in root.iter("title", "h1")
         ):
             raise ChallengeError("必应需要验证")
-
-        matches: list[ReverseImageMatch] = []
-        seen: set[str] = set()
-
-        def add(raw: str, title: str, domain: str = "", snippet: str = "") -> None:
-            url = normalize_match_url(decode_bing_redirect(raw))
-            if not url or url in seen or is_bing_internal_url(url):
-                return
-            seen.add(url)
-            matches.append(ReverseImageMatch(title=title, url=url, source=domain, snippet=snippet))
-
-        panels = _PANELS(root)
+        collector = MatchCollector(max_results, "bing")
+        # 有唯一 id 时直接使用 libxml2 的索引；旧版 class 与多面板仍按文档顺序读取。
+        panels = _PANEL(root)
+        if not panels or "acfMmWebVsi" in html_text or html_text.count("mmwebvsi") > 1:
+            panels = _PANELS(root)
         for panel in panels:
             for card in _CARDS(panel):
                 links = _SOURCE(card)
@@ -113,26 +100,26 @@ class BingVisualEngine(HttpReverseImageEngine):
                     continue
                 heading = _TITLE(card)
                 title = "".join(heading[0].itertext()).strip() if heading else ""
-                add(links[0], title[:256])
-                if len(matches) >= max_results:
-                    return deduplicate_matches(matches, max_results)
+                collector.add(parse_bing_redirect(links[0]), title[:256])
+                if collector.full:
+                    return collector.matches
 
         # 旧调用方可以直接传入 SBI 卡片片段。线上响应只能读取本次识图面板内的 m 属性。
         if not panels and legacy:
             panels = [root.getroottree().getroot()]
         for scope in panels:
-            if len(matches) >= max_results:
+            if collector.full:
                 break
             for row in json_attributes(scope, "m", ("purl", "hostPageUrl")):
-                add(
-                    str(row.get("purl") or row.get("hostPageUrl") or ""),
+                collector.add(
+                    parse_bing_redirect(row.get("purl") or row.get("hostPageUrl")),
                     str(row.get("t") or row.get("name") or ""),
                     str(row.get("dm") or ""),
                     str(row.get("desc") or ""),
                 )
-                if len(matches) >= max_results:
+                if collector.full:
                     break
-        return deduplicate_matches(matches, max_results)
+        return collector.matches
 
     @classmethod
     def _parse_results(cls, url: str, body: bytearray, max_results: int) -> ReverseImageOutput:

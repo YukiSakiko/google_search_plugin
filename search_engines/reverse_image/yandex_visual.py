@@ -2,25 +2,17 @@
 
 from __future__ import annotations
 
-import json
-import re
 from typing import Any
 from urllib.parse import parse_qs, urlparse
+import json
+import re
 
 import aiohttp
 
 from ...core.http import session_scope
+from ...core.urls import parse_http_url
 from ...core.workers import run_worker
-from .base import (
-    ReverseImageMatch,
-    ReverseImageOutput,
-    deduplicate_matches,
-    detect_image_mime_and_ext,
-    extract_domain,
-    is_yandex_internal_url,
-    json_attributes,
-    normalize_match_url,
-)
+from .base import MatchCollector, ReverseImageMatch, ReverseImageOutput, detect_image_mime_and_ext, json_attributes
 from .http_base import ChallengeError, HttpReverseImageEngine, ProviderError
 
 _YANDEX_SEARCH_URL = "https://yandex.com/images/search"
@@ -81,10 +73,9 @@ class YandexVisualEngine(HttpReverseImageEngine):
     @staticmethod
     def parse_sites_html(html_text: str, max_results: int = 8) -> tuple[list[ReverseImageMatch], list[str]]:
         """解析 Yandex cbir_page=sites 页面中的结构化 data-state JSON。"""
-        matches: list[ReverseImageMatch] = []
-        similar: list[ReverseImageMatch] = []
+        exact = MatchCollector(max_results, "yandex", reject=_is_low_quality_spam)
+        similar = MatchCollector(max_results, "yandex", reject=_is_low_quality_spam)
         tags: list[str] = []
-        seen: set[str] = set()
         fields = ("cbirSites", "cbirTags", "cbirSimilar")
 
         for state in json_attributes(html_text, "data-state", fields):
@@ -92,20 +83,15 @@ class YandexVisualEngine(HttpReverseImageEngine):
             if not isinstance(initial, dict):
                 continue
             sites = initial.get("cbirSites")
-            if isinstance(sites, dict) and len(matches) < max_results:
+            if isinstance(sites, dict) and not exact.full:
                 for site in sites.get("sites") or []:
                     if not isinstance(site, dict):
                         continue
-                    url = normalize_match_url(str(site.get("url") or ""))
-                    if not url or url in seen or is_yandex_internal_url(url):
-                        continue
-                    title = str(site.get("title") or "")
-                    domain = str(site.get("domain") or "").strip() or extract_domain(url)
-                    if _is_low_quality_spam(title, domain, url):
-                        continue
-                    seen.add(url)
-                    matches.append(ReverseImageMatch(title, url, domain, str(site.get("description") or "")))
-                    if len(matches) >= max_results:
+                    exact.add(
+                        parse_http_url(str(site.get("url") or "").strip()), str(site.get("title") or ""),
+                        str(site.get("domain") or ""), str(site.get("description") or ""),
+                    )
+                    if exact.full:
                         break
 
             labels = initial.get("cbirTags")
@@ -119,28 +105,22 @@ class YandexVisualEngine(HttpReverseImageEngine):
                         if len(tags) == 8:
                             break
 
-            if len(matches) >= max_results and len(tags) >= 8:
+            if exact.full and len(tags) >= 8:
                 break
             # 相似图片可能先于精确匹配出现，只有整页都没有精确匹配时才使用。
             alternatives = initial.get("cbirSimilar")
-            if not matches and isinstance(alternatives, dict) and len(similar) < max_results:
+            if not exact.matches and isinstance(alternatives, dict) and not similar.full:
                 for thumb in alternatives.get("thumbs") or []:
                     if not isinstance(thumb, dict):
                         continue
                     try:
-                        query = parse_qs(urlparse(str(thumb.get("linkUrl") or "")).query)
+                        query = parse_qs(urlparse(str(thumb.get("linkUrl") or "")).query, max_num_fields=128)
                     except ValueError:
                         continue
-                    url = normalize_match_url((query.get("img_url") or [""])[0])
-                    if not url or is_yandex_internal_url(url):
-                        continue
-                    title = str(thumb.get("title") or "")
-                    domain = extract_domain(url)
-                    if not _is_low_quality_spam(title, domain, url):
-                        similar.append(ReverseImageMatch(title, url, domain))
-                    if len(similar) >= max_results:
+                    similar.add(parse_http_url((query.get("img_url") or [""])[0]), str(thumb.get("title") or ""))
+                    if similar.full:
                         break
-        return deduplicate_matches(matches or similar, max_results), tags
+        return exact.matches or similar.matches, tags
 
     async def _upload_image(self, session: aiohttp.ClientSession, data: bytes) -> tuple[str, str]:
         mime, ext = detect_image_mime_and_ext(data)

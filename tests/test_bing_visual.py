@@ -41,6 +41,13 @@ def response(status=200, location="", body=""):
 
 
 class BingVisualTests(unittest.IsolatedAsyncioTestCase):
+    def test_script_comment_and_unrelated_cards_are_never_result_panels(self):
+        fake = '<section id="mmwebvsi">' + _UNRELATED + "</section>"
+        document = f"<script>var html = `{fake}`</script><!-- {fake} -->" + _UNRELATED
+        self.assertEqual(BingVisualEngine.parse_sbi_html(document, 8, legacy=False), [])
+        with self.assertRaises(bing.ChallengeError):
+            BingVisualEngine.parse_sbi_html('<h1>Verify <span>you are human</span></h1>' + fake)
+
     def engine(self, *responses):
         engine = BingVisualEngine(language="zh-CN")
         actions = iter(responses)

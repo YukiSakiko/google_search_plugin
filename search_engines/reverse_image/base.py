@@ -2,20 +2,21 @@
 
 from __future__ import annotations
 
-import json
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 from urllib.parse import unquote_plus, urlsplit
+import json
 
 from lxml import etree
 
 from ...core.google_common import GOOGLE_INTERNAL_HOSTS
 from ...core.image_media import compute_image_hash, detect_image_mime_and_ext, verify_image_data
-from ...core.urls import is_http_url
+from ...core.urls import ParsedUrl, parse_http_url
 
 __all__ = [
-    "ReverseImageEngine", "ReverseImageMatch", "ReverseImageOutput", "compute_image_hash", "deduplicate_matches",
+    "MatchCollector", "ReverseImageEngine", "ReverseImageMatch", "ReverseImageOutput", "compute_image_hash",
+    "deduplicate_matches",
     "detect_image_mime_and_ext", "extract_domain", "is_bing_internal_url", "is_google_internal_url",
     "is_host_in", "is_yandex_internal_url", "json_attributes", "normalize_match_url", "parse_cookie_header",
     "verify_image_data",
@@ -51,6 +52,11 @@ _BING_INTERNAL_HOSTS = (
     "microsoft.com",
     "live.com",
 )
+_INTERNAL_HOSTS = {
+    "google_lens": GOOGLE_INTERNAL_HOSTS,
+    "bing": _BING_INTERNAL_HOSTS,
+    "yandex": _YANDEX_INTERNAL_HOSTS,
+}
 
 
 @dataclass(slots=True)
@@ -93,10 +99,12 @@ class ReverseImageEngine(Protocol):
 
 def normalize_match_url(url: str) -> str:
     """拒绝异常地址；删除追踪字段时保留其余转义字符、顺序与签名。"""
-    raw = (url or "").strip()
-    if not is_http_url(raw):
-        return ""
-    parsed = urlsplit(raw)
+    address = parse_http_url((url or "").strip())
+    return _clean_url(address) if address else ""
+
+
+def _clean_url(address: ParsedUrl) -> str:
+    raw, parsed = address
     if not parsed.query:
         return raw
     parts = parsed.query.split("&")
@@ -118,7 +126,7 @@ def is_host_in(url: str, blocked_hosts: tuple[str, ...]) -> bool:
 
 def json_attributes(html_text: str | etree._Element, attr: str, fields: tuple[str, ...]) -> Iterator[dict[str, Any]]:
     """逐个读取属性中的结构化数据，单个坏卡片不影响后续结果。"""
-    root = etree.HTML(html_text, parser=etree.HTMLParser(no_network=True)) if isinstance(html_text, str) else html_text
+    root = etree.HTML(html_text, parser=etree.HTMLParser(no_network=True, collect_ids=False)) if isinstance(html_text, str) else html_text
     if root is None:
         return
     for el in root.iterfind(f".//*[@{attr}]"):
@@ -177,29 +185,47 @@ def parse_cookie_header(cookie_str: str, *, domain: str = ".google.com") -> list
     return cookies
 
 
+class MatchCollector:
+    """同一次地址解析完成站内链接过滤、来源提取和规范化去重。"""
+
+    def __init__(
+        self, limit: int, engine: str = "", *, reject: Callable[[str, str, str], bool] | None = None,
+    ) -> None:
+        self.limit = limit
+        self.matches: list[ReverseImageMatch] = []
+        self._seen: set[str] = set()
+        self._blocked = _INTERNAL_HOSTS.get(engine, ())
+        self._reject = reject
+
+    @property
+    def full(self) -> bool:
+        return len(self.matches) >= self.limit
+
+    def add(
+        self, address: ParsedUrl | None, title: str, source: str = "", snippet: str = "", content: str = "",
+    ) -> None:
+        if not address or self.full:
+            return
+        url = _clean_url(address)
+        if url in self._seen:
+            return
+        host = (address.parts.hostname or "").rstrip(".").removeprefix("www.")
+        if not host or any(host == site or host.endswith("." + site) for site in self._blocked):
+            return
+        source = source.strip() or host
+        if self._reject and self._reject(title, source, url):
+            return
+        self._seen.add(url)
+        self.matches.append(
+            ReverseImageMatch(" ".join(title.split()) or source, url, source, " ".join(snippet.split()), content)
+        )
+
+
 def deduplicate_matches(matches: list[ReverseImageMatch], limit: int) -> list[ReverseImageMatch]:
     """按归一化 URL 去重并截断至指定条数。"""
-    if limit <= 0:
-        return []
-    result: list[ReverseImageMatch] = []
-    seen_urls: set[str] = set()
+    collector = MatchCollector(limit)
     for item in matches:
-        cleaned_url = normalize_match_url(item.url)
-        if not cleaned_url or cleaned_url in seen_urls:
-            continue
-        seen_urls.add(cleaned_url)
-        source = (item.source or "").strip() or extract_domain(cleaned_url)
-        title = " ".join((item.title or "").split()) or source or cleaned_url
-        snippet = " ".join((item.snippet or "").split())
-        result.append(
-            ReverseImageMatch(
-                title=title,
-                url=cleaned_url,
-                source=source,
-                snippet=snippet,
-                content=item.content,
-            )
-        )
-        if len(result) >= limit:
+        if collector.full:
             break
-    return result
+        collector.add(parse_http_url(item.url.strip()), item.title, item.source, item.snippet, item.content)
+    return collector.matches

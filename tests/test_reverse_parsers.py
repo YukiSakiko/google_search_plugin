@@ -45,3 +45,12 @@ class ReverseParserTests(unittest.TestCase):
         matches, _ = YandexVisualEngine.parse_sites_html(doc, 1)
         self.assertEqual([item.title for item in matches], ["good"])
         self.assertTrue(YandexVisualEngine._is_captcha_response("", "Подтвердите, что вы не робот"))
+
+    def test_yandex_similar_duplicates_do_not_consume_the_result_limit(self):
+        thumbs = [
+            {"linkUrl": "/?img_url=https://example.org/a"},
+            {"linkUrl": "/?img_url=https://example.org/a%3Futm_medium%3Dsocial"},
+            {"linkUrl": "/?img_url=https://example.org/b"},
+        ]
+        matches, _ = YandexVisualEngine.parse_sites_html(state(cbirSimilar={"thumbs": thumbs}), 2)
+        self.assertEqual([match.url for match in matches], ["https://example.org/a", "https://example.org/b"])
