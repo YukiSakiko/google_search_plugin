@@ -98,7 +98,7 @@ class ExaEngine(JsonApiEngine):
             return []
         limit = self._limit(num_results)
         data = await self._request_json(self.BASE_URL + self.SEARCH_ENDPOINT, payload=self._build_payload(query, limit))
-        if not isinstance(data, dict) or data.get("error"):
+        if not isinstance(data, dict):
             return []
         results: list[SearchResult] = []
         seen: set[str] = set()

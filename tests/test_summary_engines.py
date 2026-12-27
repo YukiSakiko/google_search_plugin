@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
+from plugins.google_search_plugin.config import EnginesSection, SearchBackendSection
+from plugins.google_search_plugin.pipelines.engine_chain import EngineChain
+from plugins.google_search_plugin.pipelines.search_pipeline import SearchPipeline
 from plugins.google_search_plugin.search_engines.deepseek import DeepSeekEngine
+from plugins.google_search_plugin.search_engines.exa import ExaEngine
 from plugins.google_search_plugin.search_engines.tavily import TavilyEngine
 from provider_http import response_context, session_context
 
@@ -15,6 +19,60 @@ def _entry(name: str) -> dict:
 
 
 class SummaryEngineTests(unittest.IsolatedAsyncioTestCase):
+    async def test_tool_error_invalidates_explanations_and_partial_sources(self) -> None:
+        failure = {"type": "web_search_tool_result_error", "error_code": "private-detail"}
+        for error_block in (
+            {"type": "web_search_tool_result", "content": failure},
+            {"type": "web_search_tool_result", "content": [_entry("b"), failure]},
+            failure,
+        ):
+            blocks = [
+                {"type": "text", "text": "private-explanation"},
+                {"type": "web_search_tool_result", "content": [_entry("a")]},
+                error_block,
+            ]
+            context, session = session_context(response_context({"content": blocks}))
+            client = DeepSeekEngine({"api_keys": ["first", "second"]})
+            with (
+                self.subTest(block=error_block),
+                patch("aiohttp.ClientSession", return_value=context),
+                self.assertLogs(DeepSeekEngine.__module__, level="WARNING") as logs,
+            ):
+                self.assertEqual(await client.search("q", 1), [])
+            self.assertNotIn("private-", "".join(logs.output))
+            session.post.assert_called_once()
+
+    async def test_provider_errors_fall_through_and_are_not_cached_as_answers(self) -> None:
+        error = {"type": "web_search_tool_result_error", "error_code": "private-detail"}
+        blocks = [
+            {"type": "web_search_tool_result", "content": error},
+            {"type": "text", "text": "private-explanation"},
+        ]
+        for name, client, payload in (
+            ("deepseek", DeepSeekEngine, {"content": blocks}),
+            ("exa", ExaEngine, {"error": "private-detail", "results": [_entry("a")]}),
+        ):
+            backend = SearchBackendSection(engine_order=[name, "bing"])
+            engines = EnginesSection(**{f"{name}_enabled": True, f"{name}_api_keys": ["private-key"]})
+            chain = EngineChain(engines, backend)
+            chain.bing.search = AsyncMock(return_value=[])
+            pipeline = SearchPipeline(
+                backend_cfg=backend, engine_chain=chain, content_fetcher=AsyncMock(), llm_runner=AsyncMock()
+            )
+            self.addAsyncCleanup(pipeline.aclose)
+            context, session = session_context(response_context(payload), response_context(payload))
+            with (
+                self.subTest(provider=name),
+                patch("aiohttp.ClientSession", return_value=context),
+                self.assertLogs(client.__module__, level="WARNING") as logs,
+            ):
+                for _ in range(3):
+                    self.assertNotIn("private-", await pipeline.run("question"))
+            self.assertNotIn("private-", "".join(logs.output))
+            self.assertEqual(session.post.call_count, 2)
+            self.assertEqual(chain.bing.search.await_count, 3)
+            self.assertEqual(chain._circuits[name].failures, 2)
+
     async def test_blank_query_or_malformed_container_does_not_spend_another_key(self) -> None:
         for engine_class, field in ((TavilyEngine, "results"), (DeepSeekEngine, "content")):
             with self.subTest(engine_class=engine_class.__name__):

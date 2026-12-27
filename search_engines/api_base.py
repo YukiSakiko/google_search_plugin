@@ -71,6 +71,12 @@ class JsonApiEngine(ApiKeyMixin):
     def _limit(self, requested: int, cap: int = 100) -> int:
         return min(requested if requested > 0 else self.max_results, self.max_results, cap)
 
+    def _provider_failure(self, reason: str) -> None:
+        """独立调用保留空结果契约，搜索链需要区分服务故障与正常未命中。"""
+        self._logger.warning("%s %s", type(self).__name__, reason)
+        if self.config.get("_raise_api_errors"):
+            raise ProviderUnavailable
+
     def _available_keys(self) -> list[str | None]:
         candidates: list[str | None] = list(self._iter_api_keys())
         if not candidates and self.ALLOW_ANONYMOUS and not self.has_api_keys():
@@ -143,8 +149,13 @@ class JsonApiEngine(ApiKeyMixin):
                     else:
                         return None
                 if len(raw) > 128 * 1024:
-                    return await run_worker(json.loads, raw, workers=self.config.get("_workers"))
-                return json.loads(raw)
+                    data = await run_worker(json.loads, raw, workers=self.config.get("_workers"))
+                else:
+                    data = json.loads(raw)
+                if isinstance(data, dict) and (data.get("error") or data.get("type") == "error"):
+                    self._provider_failure("返回了业务错误")
+                    return None
+                return data
         except (aiohttp.ClientError, OSError, ValueError, RuntimeError) as exc:
             self._logger.warning("%s 请求失败，%s", type(self).__name__, type(exc).__name__)
             if self.config.get("_raise_api_errors"):

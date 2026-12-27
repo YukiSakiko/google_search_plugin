@@ -8,6 +8,10 @@ from .api_base import JsonApiEngine, as_rows, as_text
 from .base import SearchResult, tidy_text
 
 
+def _tool_error(value: Any) -> bool:
+    return isinstance(value, dict) and value.get("type") == "web_search_tool_result_error"
+
+
 class DeepSeekEngine(JsonApiEngine):
     """DeepSeek 官方服务端联网搜索客户端。
 
@@ -58,12 +62,23 @@ class DeepSeekEngine(JsonApiEngine):
         for block in as_rows(data.get("content")):
             if not isinstance(block, dict):
                 continue
+            content = block.get("content")
+            # 已取满来源后仍可能出现工具错误，不能把伴随的解释文字缓存成答案。
+            if _tool_error(block) or (
+                block.get("type") == "web_search_tool_result"
+                and (_tool_error(content) or any(map(_tool_error, as_rows(content))))
+            ):
+                self._provider_failure("联网搜索工具执行失败")
+                return []
             if block.get("type") == "text":
                 text = as_text(block.get("text"))
                 if text:
                     texts.append(text)
             elif block.get("type") == "web_search_tool_result":
-                for item in as_rows(block.get("content")):
+                if not isinstance(content, list):
+                    self._provider_failure("联网搜索工具未返回有效的结果列表")
+                    return []
+                for item in content:
                     if len(results) >= limit:
                         break
                     if not isinstance(item, dict):

@@ -45,7 +45,7 @@ class AnySearchEngine(JsonApiEngine):
             return []
         code = data.get("code")
         if type(code) is not int or code != 0:
-            self._logger.warning("AnySearch 返回错误，code=%s", code if type(code) is int else "invalid")
+            self._provider_failure("返回了无效的业务状态码")
             return []
         data = data.get("data")
         if not isinstance(data, dict):
