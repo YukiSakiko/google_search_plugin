@@ -536,7 +536,7 @@ class ReverseImageSection(PluginConfigBase):
     )
     bing_enabled: bool = Field(
         default=True,
-        description="使用必应识图查找相似图片和来源。需要本机浏览器，使用独立的临时会话。",
+        description="使用必应识图查找相似图片和来源，无需本机浏览器或登录。",
     )
     max_results: int = Field(
         default=8,
