@@ -183,3 +183,14 @@ class CacheTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(cache.get("a"))
             self.assertIsNone(cache.get("d"))
             self.assertEqual(len(cache), 0)
+
+    def test_size_and_weight_pressure_do_not_drop_a_neighbor_on_update(self):
+        cache = AsyncTTLCache(maxsize=3, max_weight=6, weigh=len)
+        for key in "abc":
+            cache.put(key, "x")
+        cache.put("b", "yy", ttl=2)
+        self.assertEqual([cache.get(k) for k in "abc"], ["x", "yy", "x"])
+        cache.put("d", "zzzzz")
+        self.assertEqual([cache.get(k) for k in "abcd"], [None, None, "x", "zzzzz"])
+        self.assertEqual(cache._weight, 6)
+        self.assertEqual(sum(map(len, cache._expiry.values())), 2)

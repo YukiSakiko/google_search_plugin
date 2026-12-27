@@ -47,6 +47,12 @@ def _translations(payload: bytes) -> tuple[str, ...]:
     return tuple(dict.fromkeys(item.strip() for item in items if item.strip()))[:20]
 
 
+def _result_chars(items: tuple[str, ...]) -> int:
+    if len(items) == 1:
+        return len(items[0])
+    return sum(map(len, items))
+
+
 class NbnhhshTranslator:
     name = "nbnhhsh"
 
@@ -73,7 +79,7 @@ class NbnhhshTranslator:
             maxsize=options.get("cache_size", 1000),
             ttl=self._ttl,
             max_weight=1_000_000,
-            weigh=lambda items: sum(map(len, items)),
+            weigh=_result_chars,
         )
 
     async def translate(self, query: str) -> TranslationResult:

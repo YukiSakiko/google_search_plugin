@@ -94,10 +94,14 @@ class AsyncTTLCache(Generic[K, V]):
 
     def put(self, key: K, value: V, *, ttl: float | None = None) -> None:
         duration = self._ttl if ttl is None else ttl
-        self.pop(key)
+        data = self._data
+        if key in data:
+            self._discard(key, data.pop(key))
         if self._closed or self._maxsize <= 0 or duration <= 0 or value is None:
             return
-        weight = max(0, self._weigh(value)) if self._weigh else 1
+        weight = self._weigh(value) if self._weigh else 1
+        if weight < 0:
+            weight = 0
         if self._max_weight is not None and weight > self._max_weight:
             return
         now = time.monotonic()
@@ -110,10 +114,14 @@ class AsyncTTLCache(Generic[K, V]):
         if group is None:
             group = self._expiry[duration] = OrderedDict()
         group[key] = expires
-        self._data[key] = (value, expires, weight, duration)
+        data[key] = (value, expires, weight, duration)
         self._weight += weight
-        while len(self._data) > self._maxsize or (self._max_weight is not None and self._weight > self._max_weight):
-            self._discard(*self._data.popitem(last=False))
+        if len(data) > self._maxsize:
+            old_key, old = data.popitem(last=False)
+            self._discard(old_key, old)
+        while self._max_weight is not None and self._weight > self._max_weight:
+            old_key, old = data.popitem(last=False)
+            self._discard(old_key, old)
 
     async def get_or_create(
         self,
