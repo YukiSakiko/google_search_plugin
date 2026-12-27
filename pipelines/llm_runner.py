@@ -77,7 +77,7 @@ class LLMRunner:
             seconds = timeout + 5 if deadline.expired() else timeout
             logger.warning("总结任务 %s 的%s超时 (%ds)", task, source, seconds)
             raise LLMCallError(f"总结服务调用超时 ({seconds}s)") from None
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - 宿主可转发不同模型客户端的异常，只记录类型。
             logger.warning("总结任务 %s 调用异常 (%s)", task, type(exc).__name__)
             raise LLMCallError("总结服务暂时不可用") from None
         return _response_text(result)

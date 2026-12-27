@@ -39,7 +39,7 @@ class _BotName:
             try:
                 async with asyncio.timeout(3):
                     value = await self._ctx.config.get("bot.nickname", "")
-            except Exception as exc:
+            except (RuntimeError, OSError, AttributeError, ValueError) as exc:
                 logger.debug("读取机器人昵称失败 (%s)", type(exc).__name__)
                 return ""
             return value.strip() if isinstance(value, str) else ""
@@ -247,7 +247,7 @@ class PluginRuntime:
                 async with asyncio.timeout(10):
                     await resource.aclose()
                 self._closed_resources.add(name)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - 单个组件清理失败不能阻止其余组件关闭。
                 logger.warning("关闭插件资源 %s 失败 (%s)", name, type(exc).__name__)
 
         async def close_group(*names: str) -> None:

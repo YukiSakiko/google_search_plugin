@@ -110,7 +110,7 @@ class GoogleSearchPlugin(SearchTools, LensWidgets, MaiBotPlugin):
             if self.config != old.config:
                 try:
                     new = self._build_runtime(old)
-                except Exception as exc:
+                except (RuntimeError, OSError, ValueError, ImportError, LookupError, TypeError) as exc:
                     logger.error("配置更新失败，继续使用上一版配置 (%s)", type(exc).__name__)
                     raise RuntimeError("搜索插件配置更新失败") from None
                 self._runtime = new
@@ -151,7 +151,7 @@ class GoogleSearchPlugin(SearchTools, LensWidgets, MaiBotPlugin):
                 toggle = component.enable_component if enabled else component.disable_component
                 async with asyncio.timeout(2):
                     result = await toggle(name, kind)
-            except Exception as exc:
+            except (RuntimeError, OSError, AttributeError, ValueError) as exc:
                 logger.warning("切换 %s 启用状态失败 (%s)", name, type(exc).__name__)
                 continue
             if result is False or (isinstance(result, dict) and not result.get("success")):
