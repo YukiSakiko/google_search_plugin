@@ -1,12 +1,24 @@
 import unittest
 from copy import deepcopy
 
-from plugins.google_search_plugin.config import GoogleSearchPluginConfig, SearchBackendSection
+from plugins.google_search_plugin.config import EnginesSection, GoogleSearchPluginConfig, SearchBackendSection
 from plugins.google_search_plugin.config_migration import build_legacy_upgrade_template, migrate_raw_config
 from plugins.google_search_plugin.plugin import GoogleSearchPlugin
 
 
 class ConfigMigrationTests(unittest.TestCase):
+    def test_anysearch_parsed_options_follow_edits_and_copied_snapshots(self):
+        engines = EnginesSection(anysearch_params='{"n":1}')
+        self.assertEqual(engines.anysearch_params_dict, {"n": 1})
+        engines.anysearch_params = '{"n":2}'
+        self.assertEqual(engines.anysearch_params_dict, {"n": 2})
+        snapshot = engines.model_copy(deep=True, update={"anysearch_params": '{"n":3}'})
+        self.assertEqual(snapshot.anysearch_params_dict, {"n": 3})
+        self.assertEqual(engines.anysearch_params_dict, {"n": 2})
+        engines.anysearch_params = ""
+        self.assertEqual(engines.anysearch_params_dict, {})
+        self.assertNotIn("_parsed_params", engines.model_dump())
+
     def test_unknown_legacy_default_does_not_override_user_order(self):
         for value in (None, "", "unknown", ["not a name"]):
             with self.subTest(value=value), self.assertLogs(level="WARNING"):

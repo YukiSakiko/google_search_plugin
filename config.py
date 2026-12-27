@@ -7,12 +7,11 @@
 import json
 from collections.abc import Mapping
 from datetime import datetime
-from functools import cached_property
 from pathlib import Path
 from urllib.parse import urlsplit
 from typing import Literal, cast
 
-from pydantic import field_validator, model_validator
+from pydantic import PrivateAttr, field_validator, model_validator
 
 from maibot_sdk import Field, PluginConfigBase
 
@@ -379,21 +378,32 @@ class EnginesSection(PluginConfigBase):
     def clean_anysearch_params(cls, value: str) -> str:
         return value.strip()
 
-    @cached_property
+    _parsed_params: tuple[str, dict] | None = PrivateAttr(default=None)
+
+    @property
     def anysearch_params_dict(self) -> dict:
-        """保留 TOML 可编辑的原始字符串，在同一配置快照中复用校验时解析的对象。"""
+        """按原文校验缓存，兼容赋值更新以及 Pydantic 复制后替换字段。"""
+        raw = self.anysearch_params
+        if not raw:
+            return {}
+        cached = self._parsed_params
+        if cached is not None and cached[0] == raw:
+            return cached[1]
         try:
-            params = json.loads(self.anysearch_params) if self.anysearch_params else {}
+            params = json.loads(raw)
         except (ValueError, RecursionError):
             raise ValueError("AnySearch 标签参数必须是合法 JSON 对象") from None
         if not isinstance(params, dict):
             raise ValueError("AnySearch 标签参数必须是 JSON 对象")
+        self._parsed_params = (raw, params)
         return params
 
     @model_validator(mode="after")
     def validate_anysearch_params(self) -> "EnginesSection":
         if self.anysearch_params:
             _ = self.anysearch_params_dict
+        else:
+            self._parsed_params = None
         return self
 
     @field_validator(
