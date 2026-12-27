@@ -1,9 +1,23 @@
 import unittest
+from unittest.mock import patch
+from urllib.parse import urlsplit
 
+from plugins.google_search_plugin.core import urls
 from plugins.google_search_plugin.search_engines.base import BaseSearchEngine, load_api_keys, mask_api_key, tidy_text
 
 
 class EngineBaseTests(unittest.TestCase):
+    def test_url_parts_and_escaped_source_are_available_without_reparsing(self):
+        direct = "HTTPS://EXAMPLE.org/a%2Fb?value=%3F%23#"
+        with patch.object(urls, "urlsplit", wraps=urlsplit) as split:
+            parsed = urls.parse_bing_redirect(direct)
+            self.assertEqual(parsed.url, direct)
+            self.assertEqual(parsed.parts.hostname, "example.org")
+            self.assertEqual(parsed.parts.path, "/a%2Fb")
+            split.assert_called_once_with(direct)
+        self.assertEqual(urls.normalize_url(direct, "https://www.bing.com"), direct)
+        self.assertIsNone(urls.parse_http_url("/a\nb", "https://example.com"))
+
     def test_result_limit_is_positive_and_never_exceeds_configuration(self):
         engine = BaseSearchEngine({"max_results": 3})
         self.assertEqual([engine._limit(count) for count in (-1, 0, 1, 2, 10)], [3, 3, 1, 2, 3])

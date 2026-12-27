@@ -5,13 +5,13 @@ from __future__ import annotations
 import random
 from collections.abc import Callable
 from typing import Any, TypeVar
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult
 
 import aiohttp
 
 from ..core.html import decode_html
 from ..core.http import read_limited, session_scope
-from ..core.urls import is_http_url, normalize_url
+from ..core.urls import normalize_url, parse_http_url
 from ..core.workers import run_worker
 from .base import BaseSearchEngine
 
@@ -50,10 +50,7 @@ class HtmlSearchEngine(BaseSearchEngine):
         self._workers = self.config.get("_workers")
         self._transport = self.config.get("_transport")
 
-    def _approved(self, url: str) -> bool:
-        if not is_http_url(url):
-            return False
-        parts = urlsplit(url)
+    def _approved(self, parts: SplitResult) -> bool:
         return parts.scheme == "https" and parts.hostname in self._hosts and parts.port in {None, 443}
 
     async def _request_html(
@@ -64,11 +61,12 @@ class HtmlSearchEngine(BaseSearchEngine):
         follow: bool = True,
         max_bytes: int = _MAX_SERP_BYTES,
     ) -> tuple[int, str, str]:
-        if not self._approved(url):
+        parsed = parse_http_url(url)
+        if not parsed or not self._approved(parsed.parts):
             raise ValueError("搜索页面地址不在引擎允许的范围内")
         request_headers = {
             **self.headers,
-            "Referer": f"https://{urlsplit(url).netloc}/",
+            "Referer": f"https://{parsed.parts.netloc}/",
             "User-Agent": random.choice(self._agents),
             **(headers or {}),
         }
@@ -84,11 +82,11 @@ class HtmlSearchEngine(BaseSearchEngine):
                         allow_redirects=False,
                     ) as response:
                         if response.status in _REDIRECTS:
-                            destination = normalize_url(response.headers.get("Location", ""), url)
-                            if follow and self._approved(destination):
-                                url = destination
+                            destination = parse_http_url(response.headers.get("Location", ""), url)
+                            if follow and destination and self._approved(destination.parts):
+                                url = destination.url
                                 continue
-                            return response.status, destination, ""
+                            return response.status, destination.url if destination else "", ""
                         if response.status != 200:
                             return response.status, url, ""
                         body = await read_limited(response, max_bytes)

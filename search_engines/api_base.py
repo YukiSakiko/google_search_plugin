@@ -11,12 +11,11 @@ from contextlib import nullcontext
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any
-from urllib.parse import urlsplit
 
 import aiohttp
 
 from ..core.http import read_limited, session_scope
-from ..core.urls import is_http_url
+from ..core.urls import parse_http_url
 from ..core.workers import run_worker
 from .base import ApiKeyMixin, result_limit
 
@@ -100,7 +99,8 @@ class JsonApiEngine(ApiKeyMixin):
         keys = self._available_keys()
         if not keys:
             return None
-        if not is_http_url(url) or urlsplit(url).scheme != "https" or "?" in url or "#" in url:
+        endpoint = parse_http_url(url)
+        if not endpoint or endpoint.parts.scheme != "https" or "?" in url or "#" in url:
             self._logger.warning("%s 服务地址不合法，已跳过请求", type(self).__name__)
             return None
 

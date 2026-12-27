@@ -7,7 +7,7 @@ import logging
 import time
 from itertools import islice
 from typing import Any
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import SplitResult, parse_qs, urlencode, urlsplit
 
 from lxml import etree
 from lxml.html import HtmlElement
@@ -69,8 +69,8 @@ class GoogleEngine(HtmlSearchEngine):
         }
         return f"https://{self._domain}/search?{urlencode(params)}"
 
-    def _approved(self, url: str) -> bool:
-        return super()._approved(url) and urlsplit(url).path.rstrip("/") == "/search"
+    def _approved(self, parts: SplitResult) -> bool:
+        return super()._approved(parts) and parts.path.rstrip("/") == "/search"
 
     async def _fetch(self, url: str) -> tuple[int, str, str]:
         # client=ms-opera-mini 配套精简版页面，使用固定标识，避免返回需执行脚本的空页面。
