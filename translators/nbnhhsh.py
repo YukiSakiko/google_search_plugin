@@ -39,8 +39,14 @@ def _translations(payload: bytes) -> tuple[str, ...]:
         return ()
     if not isinstance(data, list) or not isinstance(data[0], dict):
         raise TranslatorAPIError("翻译服务返回了未知格式")
-    items = data[0].get("trans")
-    if items is None and ("name" in data[0] or "trans" in data[0]):
+    row = data[0]
+    if row.get("error") or row.get("success", True) is not True:
+        raise TranslatorAPIError("翻译服务返回了错误")
+    name = row.get("name")
+    if "name" in row and (not isinstance(name, str) or not name.strip()):
+        raise TranslatorAPIError("翻译结果名称无效")
+    items = row.get("trans")
+    if items is None and name:
         return ()
     if not isinstance(items, list) or any(not isinstance(item, str) for item in items):
         raise TranslatorAPIError("翻译结果格式无效")

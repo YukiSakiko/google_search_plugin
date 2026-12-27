@@ -59,6 +59,26 @@ class TranslatorTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue((await self.translator.translate(term)).cached)
         self.assertEqual(len(self.requests), 2)
 
+    async def test_failed_rows_and_malformed_empty_rows_do_not_poison_the_cache(self):
+        for index, row in enumerate(
+            (
+                {"name": "abc", "error": "unavailable"},
+                {"name": "abc", "success": False, "trans": ["错误"]},
+                {"name": False},
+                {"name": "  "},
+                {"trans": None},
+            )
+        ):
+            with self.subTest(row=row):
+                term = f"term{index}"
+                self.replies.extend([(200, [row]), (200, [{"name": term, "trans": ["恢复"]}])])
+                with self.assertRaises(TranslatorAPIError):
+                    await self.translator.translate(term)
+                result = await self.translator.translate(term)
+                self.assertFalse(result.cached)
+                self.assertEqual(result.translations, ["恢复"])
+        self.assertEqual(len(self.requests), 10)
+
     async def test_only_listed_statuses_retry_and_failed_calls_leave_no_cache_entries(self):
         for status in (501, 505, 508, 599):
             with self.subTest(status=status):
