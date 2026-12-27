@@ -41,7 +41,6 @@ class SogouEngine(HtmlSearchEngine):
         super().__init__(config)
         self.headers["Accept-Language"] = "zh-CN,zh;q=0.9,en;q=0.8"
         self._redirect_slots = asyncio.Semaphore(6)
-        self._blocked_until = 0.0
 
     async def _get_next_page(self, query: str) -> str:
         params = {
@@ -52,7 +51,7 @@ class SogouEngine(HtmlSearchEngine):
         }
         status, location, html = await self._request_html(f"{_BASE}/web?{urlencode(params)}", follow=False)
         if status in {403, 429} or urlsplit(location).path.startswith("/captcha"):
-            self._blocked_until = time.monotonic() + 120
+            self._block_until(time.monotonic() + 120)
             return ""
         if status != 200:
             raise HtmlStatusError(status)

@@ -49,7 +49,6 @@ class GoogleEngine(HtmlSearchEngine):
         super().__init__(config)
         self.language = normalize_google_language(self.config.get("language") or "")
         self._domain = _SUBDOMAIN_BY_LANG.get(self.language, "www.google.com")
-        self._blocked_until = 0.0
 
     def _build_url(self, query: str) -> str:
         language = self.language
@@ -109,6 +108,8 @@ class GoogleEngine(HtmlSearchEngine):
     @classmethod
     def _parse_link(cls, raw: str) -> tuple[ParsedUrl | None, bool]:
         """保留目标查询串，只解析一次跳转外壳及实际外链。"""
+        if not raw:
+            return None, False
         if raw.startswith("/url?"):
             query = raw[5:].partition("#")[0]
         else:
@@ -192,13 +193,13 @@ class GoogleEngine(HtmlSearchEngine):
                 for _ in range(2):
                     status, final_url, html = await self._fetch(url)
                     if self._is_captcha(status, final_url, html):
-                        self._blocked_until = time.monotonic() + 300
                         logger.warning("Google 搜索暂时需要验证，稍后再试")
+                        self._block_until(time.monotonic() + 300)
                         return []
                     if status != 200:
                         raise HtmlStatusError(status)
                     if self._is_javascript_wall(status, html):
-                        self._blocked_until = time.monotonic() + 60
+                        self._block_until(time.monotonic() + 60)
                         return []
                     results, opaque = await self._parse_in_worker(self._parse, html, limit)
                     del html

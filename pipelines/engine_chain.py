@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 import asyncio
 import logging
 
-from ..search_engines.protocols import DeliveryMode, SearchRequest
+from ..search_engines.protocols import DeliveryMode, EngineCooldown, SearchRequest
 from ..search_engines.registry import ENGINE_SPECS, EngineRegistry
 
 if TYPE_CHECKING:
@@ -43,11 +43,15 @@ class _Circuit:
         self.probing = bool(self.retry_at)
         return self.generation
 
-    def finish(self, generation: int, *, failed: bool | None) -> None:
+    def finish(self, generation: int, *, failed: bool | None, blocked_until: float = 0) -> None:
         # 已熔断时，之前并发发出的请求不能提前结束冷却或连续增加退避。
         if generation != self.generation:
             return
         self.probing = False
+        if blocked_until:
+            self.retry_at = blocked_until
+            self.generation += 1
+            return
         if failed is None:
             return
         if not failed:
@@ -111,6 +115,7 @@ class EngineChain(EngineRegistry):
         until = now + self._deepseek_timeout if deadline is None else min(now + self._backend_cfg.timeout, deadline)
         budget = asyncio.timeout_at(until)
         failed = None
+        blocked_until = 0.0
         try:
             spec = ENGINE_SPECS[name]
             engine = self.get_optional_engine(name)
@@ -122,6 +127,8 @@ class EngineChain(EngineRegistry):
             if results:
                 logger.info("%s 搜索成功，返回 %d 条", name, len(results))
                 return SearchResponse(results, name)
+        except EngineCooldown as cooldown:
+            blocked_until = cooldown.until
         except Exception as exc:  # noqa: BLE001 - 第三方引擎异常文本可能包含代理或凭据。
             if budget.expired() and until == deadline:
                 # 已被上游引擎用掉一部分时间，不能把整条链的超时算作当前服务故障。
@@ -130,7 +137,7 @@ class EngineChain(EngineRegistry):
                 failed = True
                 logger.warning("%s 搜索失败 (%s)", name, type(exc).__name__)
         finally:
-            circuit.finish(generation, failed=failed)
+            circuit.finish(generation, failed=failed, blocked_until=blocked_until)
         return None
 
     async def _try_pair(

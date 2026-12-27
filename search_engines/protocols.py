@@ -11,6 +11,14 @@ if TYPE_CHECKING:
 DeliveryMode = Literal["direct_answer", "direct", "summarize"]
 
 
+class EngineCooldown(Exception):
+    """服务明确要求稍后再试，搜索链按照同一单调时钟截止时间暂停该引擎。"""
+
+    def __init__(self, until: float) -> None:
+        super().__init__(until)
+        self.until = until
+
+
 class SearchEngine(Protocol):
     async def search(self, query: str, num_results: int) -> list[SearchResult]: ...
 

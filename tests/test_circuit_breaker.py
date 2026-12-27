@@ -25,6 +25,67 @@ def _make_chain() -> EngineChain:
 
 
 class CircuitBreakerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_exhausted_credentials_skip_the_whole_engine_until_the_earliest_retry(self):
+        backend = SearchBackendSection(engine_order=["anysearch", "bing"])
+        chain = EngineChain(EnginesSection(anysearch_api_keys=["first", "second"]), backend)
+        chain.bing.search = AsyncMock(return_value=_HITS)
+        context, session = session_context(
+            response_context(status=401),
+            response_context(status=429, headers={"Retry-After": "17"}),
+            response_context({"code": 0, "data": {"results": [{"title": "ok", "url": "https://example.org/"}]}}),
+        )
+        with (
+            patch(_CLOCK, return_value=100) as clock,
+            patch("plugins.google_search_plugin.search_engines.api_base.time") as api_clock,
+            patch("aiohttp.ClientSession", return_value=context),
+            patch.object(chain.anysearch, "search", wraps=chain.anysearch.search) as search,
+        ):
+            api_clock.monotonic.return_value = 100
+            self.assertEqual((await chain.search_with_fallback("first", 1)).engine, "bing")
+            clock.return_value = 116.9
+            self.assertEqual((await chain.search_with_fallback("next", 1)).engine, "bing")
+            search.assert_awaited_once()
+            clock.return_value = api_clock.monotonic.return_value = 117
+            self.assertEqual((await chain.search_with_fallback("after", 1)).engine, "anysearch")
+        self.assertEqual(session.post.call_count, 3)
+        headers = [call.kwargs["headers"]["Authorization"] for call in session.post.call_args_list]
+        self.assertEqual(headers[1], headers[2])
+
+    async def test_google_challenge_skips_engine_for_300_seconds_then_allows_a_single_probe(self):
+        backend = SearchBackendSection(engine_order=["google", "bing"])
+        chain = EngineChain(EnginesSection(google_enabled=True), backend)
+        chain.bing.search = AsyncMock(return_value=_HITS)
+        challenge = (302, "https://sorry.google.com/sorry/index", "")
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def recover(*_args):
+            started.set()
+            await release.wait()
+            return _HITS
+
+        with (
+            patch(_CLOCK, return_value=20) as clock,
+            patch("plugins.google_search_plugin.search_engines.google.time") as google_clock,
+            patch.object(chain.google, "_fetch", return_value=challenge) as fetch,
+        ):
+            google_clock.monotonic.return_value = 20
+            self.assertEqual((await chain.search_with_fallback("first", 1)).engine, "bing")
+            fetch.assert_awaited_once()
+            chain.google.search = AsyncMock(side_effect=recover)
+            clock.return_value = 319.9
+            self.assertEqual((await chain.search_with_fallback("next", 1)).engine, "bing")
+            chain.google.search.assert_not_awaited()
+            clock.return_value = 320
+            probe = asyncio.create_task(chain.search_with_fallback("probe", 1))
+            try:
+                await asyncio.wait_for(started.wait(), 1)
+                self.assertEqual((await chain.search_with_fallback("other", 1)).engine, "bing")
+                chain.google.search.assert_awaited_once()
+            finally:
+                release.set()
+            self.assertEqual((await probe).engine, "google")
+            self.assertEqual((await chain.search_with_fallback("after", 1)).engine, "google")
+
     async def test_opt_in_hedge_waits_two_seconds_and_joins_slow_primary(self) -> None:
         backend = SearchBackendSection(engine_order=["bing", "sogou"], parallel_fallback=True)
         chain = EngineChain(EnginesSection(), backend)

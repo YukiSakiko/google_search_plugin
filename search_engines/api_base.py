@@ -18,6 +18,7 @@ from ..core.http import read_limited, session_scope
 from ..core.urls import parse_http_url
 from ..core.workers import run_worker
 from .base import ApiKeyMixin, result_limit
+from .protocols import EngineCooldown
 from .registry import EngineInput
 
 _MAX_JSON_BYTES = 4 * 1024 * 1024
@@ -100,11 +101,16 @@ class JsonApiEngine(ApiKeyMixin):
         until = time.monotonic() + _retry_delay(status, retry_after)
         if key is None or status in self.SHARED_QUOTA_STATUSES:
             self._quota_retry_at = max(self._quota_retry_at, until)
-            return False
-        self._key_cooldowns[key] = max(self._key_cooldowns.get(key, 0), until)
-        if len(self._key_cooldowns) == len(self._api_keys):
-            self._all_keys_retry_at = min(self._key_cooldowns.values())
-        return True
+        else:
+            self._key_cooldowns[key] = max(self._key_cooldowns.get(key, 0), until)
+            if len(self._key_cooldowns) == len(self._api_keys):
+                self._all_keys_retry_at = min(self._key_cooldowns.values())
+        retry_at = max(self._quota_retry_at, self._all_keys_retry_at)
+        if retry_at <= time.monotonic():
+            return True
+        if self.config.get("_raise_api_errors"):
+            raise EngineCooldown(retry_at)
+        return False
 
     async def _request_json(
         self,

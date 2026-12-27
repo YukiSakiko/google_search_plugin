@@ -15,6 +15,7 @@ from ..core.http import read_limited, session_scope
 from ..core.urls import normalize_url, parse_http_url
 from ..core.workers import run_worker
 from .base import BaseSearchEngine
+from .protocols import EngineCooldown
 from .registry import EngineInput
 
 _T = TypeVar("_T")
@@ -74,6 +75,12 @@ class HtmlSearchEngine(BaseSearchEngine):
         self._agents = self.config.get("user_agents") or (_DEFAULT_USER_AGENT,)
         self._workers = self.config.get("_workers")
         self._transport = self.config.get("_transport")
+        self._blocked_until = 0.0
+
+    def _block_until(self, until: float) -> None:
+        self._blocked_until = until
+        if self.config.get("_raise_api_errors"):
+            raise EngineCooldown(until)
 
     def _approved(self, parts: SplitResult) -> bool:
         return parts.scheme == "https" and parts.hostname in self._hosts and parts.port in {None, 443}
