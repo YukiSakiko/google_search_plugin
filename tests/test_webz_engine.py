@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+from unittest.mock import patch
 import asyncio
 import json
 import os
 import unittest
-from datetime import UTC, datetime
-from unittest.mock import patch
 
 from plugins.google_search_plugin.search_engines.webz import WebzEngine
 from provider_http import response_context, session_context

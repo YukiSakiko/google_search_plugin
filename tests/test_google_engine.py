@@ -1,8 +1,8 @@
-import asyncio
-import unittest
 from html import escape
 from unittest.mock import MagicMock, patch
 from urllib.parse import parse_qs, urlencode, urlsplit
+import asyncio
+import unittest
 
 from plugins.google_search_plugin.core.workers import WorkerPool
 from plugins.google_search_plugin.search_engines import google

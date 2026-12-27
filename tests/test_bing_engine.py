@@ -1,8 +1,8 @@
+from html import escape
+from unittest.mock import MagicMock, patch
 import asyncio
 import json
 import unittest
-from html import escape
-from unittest.mock import MagicMock, patch
 
 from plugins.google_search_plugin.core.compression import ResponseTooLarge
 from plugins.google_search_plugin.core.workers import WorkerPool
@@ -131,7 +131,7 @@ class BingTests(unittest.IsolatedAsyncioTestCase):
         first = "https://img.example/a?x=1&y=%26"
         fake = link("https://fake.example/", "fake")
         html = (
-            f'<!-- {fake} --><script>var card = {fake!r};</script>'
+            f"<!-- {fake} --><script>var card = {fake!r};</script>"
             + link(first, 'A "B" & <C>')
             + link(first, "duplicate")
             + link("//img.example/b", "second")

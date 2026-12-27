@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import unittest
 from unittest.mock import AsyncMock, patch
+import unittest
 
 from plugins.google_search_plugin.config import EnginesSection, SearchBackendSection
 from plugins.google_search_plugin.pipelines.engine_chain import EngineChain

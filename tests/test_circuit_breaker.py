@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+from unittest.mock import AsyncMock, patch
 import asyncio
 import unittest
-from unittest.mock import AsyncMock, patch
 
 from plugins.google_search_plugin.config import EnginesSection, SearchBackendSection
 from plugins.google_search_plugin.pipelines.engine_chain import EngineChain, SearchResponse, search_time_budget

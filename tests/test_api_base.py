@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
+from unittest.mock import MagicMock, patch
 import asyncio
 import gzip
 import json
 import unittest
-from unittest.mock import MagicMock, patch
 
 from plugins.google_search_plugin.search_engines.api_base import JsonApiEngine, ProviderUnavailable
 from provider_http import response_context, session_context
@@ -80,9 +80,10 @@ class ApiRequestTests(unittest.IsolatedAsyncioTestCase):
             response_context({"ok": 2}),
             response_context(status=403),
         )
-        with patch("aiohttp.ClientSession", return_value=context), patch.object(
-            engine, "_iter_api_keys", return_value=keys
-        ) as shuffle:
+        with (
+            patch("aiohttp.ClientSession", return_value=context),
+            patch.object(engine, "_iter_api_keys", return_value=keys) as shuffle,
+        ):
             for index in (1, 2):
                 self.assertEqual(await engine._request_json(_ENDPOINT, payload={}), {"ok": index})
             self.assertIsNone(await engine._request_json(_ENDPOINT, payload={}))

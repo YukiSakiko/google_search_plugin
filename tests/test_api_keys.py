@@ -47,7 +47,9 @@ def _configured_engines() -> EnginesSection:
 class ApiKeyConfigTests(unittest.TestCase):
     def test_models_only_expose_api_key_lists(self) -> None:
         fields = EnginesSection.model_fields
-        self.assertEqual({field.removesuffix("_api_keys") for field in fields if field.endswith("_api_keys")}, _PROVIDERS)
+        self.assertEqual(
+            {field.removesuffix("_api_keys") for field in fields if field.endswith("_api_keys")}, _PROVIDERS
+        )
         for provider in _PROVIDERS:
             with self.subTest(provider=provider):
                 self.assertIn(f"{provider}_api_keys", fields)
