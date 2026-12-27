@@ -303,7 +303,7 @@ class ReverseImagePipeline:
 
         return YandexVisualEngine(
             enabled=self._cfg.yandex_enabled, proxy=self._proxy, timeout=_stage_limits(self._backend.timeout)[1],
-            language=self._language, user_agent=random.choice(self._backend.user_agents) if self._backend.user_agents else "",
+            language=self._language, user_agent=self._backend.user_agents[0] if self._backend.user_agents else "",
             transport=self._transport, workers=self._workers,
         )
 
@@ -313,7 +313,7 @@ class ReverseImagePipeline:
 
         return BingVisualEngine(
             enabled=self._cfg.bing_enabled, proxy=self._proxy, timeout=_stage_limits(self._backend.timeout)[2],
-            language=self._language, user_agent=random.choice(self._backend.user_agents) if self._backend.user_agents else "",
+            language=self._language, user_agent=self._backend.user_agents[0] if self._backend.user_agents else "",
             workers=self._workers,
         )
 

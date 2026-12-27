@@ -41,6 +41,13 @@ class ReverseCacheTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(pipe.aclose)
         return pipe
 
+    async def test_visual_search_sessions_use_the_first_configured_user_agent(self):
+        pipe = self.pipeline(google_lens_enabled=False)
+        pipe._backend.user_agents = ["primary", "secondary"]
+        with patch.object(reverse.random, "choice", return_value="secondary"):
+            for engine in (pipe.bing, pipe.yandex):
+                self.assertEqual(engine._headers["User-Agent"], "primary")
+
     async def test_hash_hit_and_ten_parallel_subscribers_require_one_decode(self):
         pipe = self.pipeline()
         with patch.object(reverse, "_decode_image", wraps=reverse._decode_image) as decode:
