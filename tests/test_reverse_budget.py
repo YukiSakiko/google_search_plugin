@@ -54,6 +54,81 @@ class ReverseBudgetTests(unittest.IsolatedAsyncioTestCase):
             engine.search.assert_awaited_with(image_bytes=b"data", image_url="", max_results=8)
         await pipe.aclose()
 
+    async def test_only_opted_in_public_urls_run_yandex_and_bing_in_parallel(self):
+        pipe = reverse.ReverseImagePipeline(
+            reverse_cfg=ReverseImageSection(google_lens_enabled=False, parallel_fallback=True),
+            backend_cfg=SearchBackendSection(),
+        )
+        self.addAsyncCleanup(pipe.aclose)
+        plain = "https://example.org/picture.jpg"
+        started: set[str] = set()
+        together = asyncio.Event()
+
+        async def reply(name, **kwargs):
+            self.assertIsNone(kwargs["image_bytes"])
+            self.assertEqual(kwargs["image_url"], plain)
+            started.add(name)
+            if len(started) == 2:
+                together.set()
+            await together.wait()
+            return ReverseImageOutput(engine=name, matches=[ReverseImageMatch(name, f"https://example.org/{name}")])
+
+        async def yandex(**kwargs):
+            return await reply("yandex", **kwargs)
+
+        async def bing(**kwargs):
+            return await reply("bing", **kwargs)
+
+        pipe.yandex.search = yandex
+        pipe.bing.search = bing
+        result = await asyncio.wait_for(pipe.search_raw(image_bytes=b"sample", image_url=plain), 1)
+        self.assertEqual(result.engine, "yandex+bing")
+        self.assertEqual([item.title for item in result.matches], ["yandex", "bing"])
+
+    async def test_signed_url_stays_sequential_even_in_parallel_mode(self):
+        pipe = reverse.ReverseImagePipeline(
+            reverse_cfg=ReverseImageSection(google_lens_enabled=False, parallel_fallback=True, max_results=1),
+            backend_cfg=SearchBackendSection(),
+        )
+        self.addAsyncCleanup(pipe.aclose)
+        match = ReverseImageMatch("source", "https://example.org/source")
+        pipe.yandex.search = AsyncMock(return_value=ReverseImageOutput(engine="yandex", matches=[match]))
+        pipe.bing.search = AsyncMock()
+        await pipe.search_raw(image_bytes=b"sample", image_url="https://example.org/image?token=private")
+        pipe.yandex.search.assert_awaited_once_with(image_bytes=b"sample", image_url="", max_results=1)
+        pipe.bing.search.assert_not_awaited()
+
+    async def test_lens_hedge_requires_opt_in_and_cancels_pending_competitor(self):
+        self.assertEqual(reverse._LENS_HEDGE_DELAY, 7)
+        for enabled in (False, True):
+            pipe = reverse.ReverseImagePipeline(
+                reverse_cfg=ReverseImageSection(parallel_fallback=enabled), backend_cfg=SearchBackendSection(),
+            )
+            self.addAsyncCleanup(pipe.aclose)
+            entered, cancelled = asyncio.Event(), asyncio.Event()
+
+            async def lens(**kwargs):
+                if enabled:
+                    await entered.wait()
+                else:
+                    await asyncio.sleep(0.05)
+                return ReverseImageOutput(engine="google_lens", ai_overview="完整回答")
+
+            async def slow_yandex(**kwargs):
+                entered.set()
+                try:
+                    await asyncio.Future()
+                finally:
+                    cancelled.set()
+
+            pipe.google_lens.search = lens
+            pipe.yandex.search = slow_yandex
+            with patch.object(reverse, "_LENS_HEDGE_DELAY", 0.02):
+                result = await asyncio.wait_for(pipe.search_raw(image_bytes=b"sample"), 1)
+            self.assertEqual((result.engine, result.ai_overview), ("google_lens", "完整回答"))
+            self.assertEqual((entered.is_set(), cancelled.is_set()), (enabled, enabled))
+            self.assertNotIn("bing", vars(pipe))
+
     async def test_useful_result_never_uploads_to_additional_providers(self):
         pipe = reverse.ReverseImagePipeline(
             reverse_cfg=ReverseImageSection(google_lens_enabled=False, max_results=1),

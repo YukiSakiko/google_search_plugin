@@ -9,11 +9,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import replace
 from functools import cached_property
 from pathlib import Path
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 from urllib.parse import urlsplit
 import asyncio
 import binascii
@@ -42,6 +42,7 @@ logger = logging.getLogger(__name__)
 
 _MAX_CACHE_ENTRIES = 128
 _ENGINE_ORDER = ("google_lens", "yandex", "bing")
+_LENS_HEDGE_DELAY = 7.0
 _URL_CACHE_MAX_SECONDS = 60
 _LENS_RETRIES = (60, 120, 240, 480, 600)
 _BING_RETRIES = (15, *_LENS_RETRIES)
@@ -150,6 +151,28 @@ async def _run_stage(engine: str, seconds: int, call: Awaitable[ReverseImageOutp
         return ReverseImageOutput(engine=engine, error="服务暂不可用")
     finally:
         logger.info("以图搜图阶段 engine=%s elapsed_ms=%.0f", engine, (time.monotonic() - started) * 1000)
+
+
+def _sufficient(output: ReverseImageOutput, target: int) -> bool:
+    return output.has_useful_data and (output.engine == "google_lens" or len(output.matches) >= target)
+
+
+async def _run_pair(
+    run: Callable[[int], Coroutine[Any, Any, ReverseImageOutput]], index: int, delay: float, target: int,
+) -> tuple[list[ReverseImageOutput], int]:
+    """仅显式开启并行降级时调用。首个完整结果可结束另一请求，部分结果按原顺序合并。"""
+    async with asyncio.TaskGroup() as tasks:
+        first = tasks.create_task(run(index))
+        if delay and (await asyncio.wait((first,), timeout=delay))[0]:
+            return [first.result()], 1
+        second = tasks.create_task(run(index + 1))
+        done, _ = await asyncio.wait((first, second), return_when=asyncio.FIRST_COMPLETED)
+        for candidate, other in ((first, second), (second, first)):
+            if candidate in done and _sufficient(candidate.result(), target):
+                other.cancel()
+                return [candidate.result()], 2
+        return [await first, await second], 2
+
 
 _ENGINE_LABELS = {
     "google_lens": "Google Lens",
@@ -354,7 +377,7 @@ class ReverseImagePipeline:
         image_bytes: bytes | None = None,
         image_url: str = "",
     ) -> ReverseImageOutput:
-        """仅在上游结果不足时把图片交给下一个已启用的识图服务。"""
+        """默认仅在上游结果不足时降级。并行模式也不转发带签名的链接。"""
         limits = _stage_limits(self._backend.timeout, self._cfg.google_lens_overview_wait_seconds)
         stages = [
             (name, cap) for name, cap in zip(_ENGINE_ORDER, limits, strict=True)
@@ -370,18 +393,30 @@ class ReverseImagePipeline:
         deadline = time.monotonic() + 60 - 5 - download
         if self._cfg.fetch_content:
             deadline -= min(self._backend.content_timeout, 4)
-        for index, (name, cap) in enumerate(stages):
+        async def run(index: int) -> ReverseImageOutput:
+            name, cap = stages[index]
             reserve = sum(min(5, later_cap) for _, later_cap in stages[index + 1:])
             available = max(0, int(deadline - time.monotonic()) - reserve)
-            output = await _run_stage(
-                name, min(cap, available), self._search_engine(name, image_bytes, public_url),
-            )
-            if output.has_useful_data:
-                useful.append(output)
-                if name == "google_lens" or len(output.matches) >= min(3, max_results):
-                    break
-            elif output.error:
-                errors.append(f"{_ENGINE_LABELS[name]}: {output.error}")
+            return await _run_stage(name, min(cap, available), self._search_engine(name, image_bytes, public_url))
+
+        target = min(3, max_results)
+        index = 0
+        while index < len(stages):
+            pair = tuple(name for name, _ in stages[index:index + 2])
+            if self._cfg.parallel_fallback and pair == ("google_lens", "yandex"):
+                outputs, used = await _run_pair(run, index, _LENS_HEDGE_DELAY, target)
+            elif self._cfg.parallel_fallback and public_url and pair == ("yandex", "bing"):
+                outputs, used = await _run_pair(run, index, 0, target)
+            else:
+                outputs, used = [await run(index)], 1
+            index += used
+            for output in outputs:
+                if _sufficient(output, target) and (not useful or output.engine == "google_lens"):
+                    return output
+                if output.has_useful_data:
+                    useful.append(output)
+                elif output.error:
+                    errors.append(f"{_ENGINE_LABELS[output.engine]}: {output.error}")
 
         if not useful:
             return ReverseImageOutput(engine="", error="；".join(errors) if len(errors) == len(stages) else "")
