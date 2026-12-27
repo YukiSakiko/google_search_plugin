@@ -15,8 +15,15 @@ from lxml import html as lxml_html
 logger = logging.getLogger(__name__)
 _META_CHARSET = re.compile(rb"""<meta\b[^>]{0,1024}?\bcharset\s*=\s*['"]?\s*([a-z0-9._-]+)""", re.IGNORECASE)
 _XML_DECLARATION = re.compile(r"^\s*<\?xml\b[^>]*\?>", re.IGNORECASE)
-_SCRIPT_OPEN = re.compile(rb"""<script(?:\s(?:[^<>"']++|"[^<>"]*+"|'[^<>']*+')*+)?>""")
+_ATTRIBUTES = rb"""(?:\s(?:[^<>"']++|"[^<>"]*+"|'[^<>']*+')*+)?"""
+_SCRIPT_OPEN = re.compile(rb"<script" + _ATTRIBUTES + rb">")
 _RAW_CONTEXT = re.compile(rb"<(?:textarea|xmp|plaintext|iframe|noembed|noscript|script)\b", re.IGNORECASE)
+_NAVIGATION = re.compile(
+    rb"<(?P<tag>aside|nav|footer)" + _ATTRIBUTES + rb">"
+    rb"(?:[^<]++|</?(?:a|span|b|strong|em|i|li|ul|p|div)" + _ATTRIBUTES + rb">)*+"
+    rb"</(?P=tag)>\s*+"
+)
+_NAVIGATION_RUN = re.compile(rb"(?:" + _NAVIGATION.pattern + rb")++")
 _NOISE = ("script", "style", "noscript", "nav", "header", "footer", "aside", "iframe", "template", "svg")
 _CONTAINERS = {"body", "div", "main", "section"}
 _ARTICLE_BLOCKS = {"p", "h1", "h2", "h3", "h4", "h5", "h6"}
@@ -226,24 +233,56 @@ def _simple_article(body: lxml_html.HtmlElement, limit: int) -> str | None:
     return article[:limit] if limit > 0 else article
 
 
-def _compact_script(raw: bytes) -> bytes:
-    """首个大脚本占据页面主体时，在解码和建树前去掉无标记的负载，保留开闭标签。"""
+def _markup_boundary(raw: bytes, start: int, offset: int = 0) -> bool:
+    # 属性、注释或文本框里出现的标签样例不能视作真实元素。
+    return (
+        raw.rfind(b"<", offset, start) <= raw.rfind(b">", offset, start)
+        and raw.rfind(b"<!--", offset, start) <= raw.rfind(b"-->", offset, start)
+        and not _RAW_CONTEXT.search(raw, offset, start)
+    )
+
+
+def _repeated_navigation(raw: bytes) -> tuple[int, int]:
+    """预先收缩连续的简单导航区，保留第一份让 DOM 正常处理边界。"""
+    if len(raw) < 8192 or not (match := _NAVIGATION.search(raw, 0, 16384)):
+        return 0, 0
+    start, first = match.span()
+    block = width = first - start
+    view = memoryview(raw)
+    end = first
+    # 按已匹配长度倍增比较，避免为重复区分配中间副本。
+    while raw.startswith(view[start : start + width], end):
+        end += width
+        width *= 2
+    while width > block:
+        width //= 2
+        if raw.startswith(view[start : start + width], end):
+            end += width
+    if end == first:
+        # 导航文字不同也可安全移除完整的连续区块，限制单次正则扫描量。
+        run = _NAVIGATION_RUN.match(raw, first, first + 128 * 1024)
+        if run:
+            end = run.end()
+    if end - first < 4096 or not _markup_boundary(raw, start):
+        return 0, 0
+    return first, end
+
+
+def _compact_markup(raw: bytes) -> bytes:
+    """减少解码和建树前的冗余输入，大脚本只移除不含标记的负载，保留开闭标签。"""
     if len(raw) < 2048:
         return raw
-    start = raw.find(b"<script", 0, 16384)
-    if start < 0 or not (opening := _SCRIPT_OPEN.match(raw, start, start + 1024)):
-        return raw
-    end = raw.find(b"<", opening.end())
-    if end - opening.end() < len(raw) // 2 or not raw.startswith(b"</script>", end):
-        return raw
-    # 属性、注释或文本框里出现的标签样例不能视作真实脚本。
-    if (
-        raw.rfind(b"<", 0, start) > raw.rfind(b">", 0, start)
-        or raw.rfind(b"<!--", 0, start) > raw.rfind(b"-->", 0, start)
-        or _RAW_CONTEXT.search(raw, 0, start)
-    ):
-        return raw
-    return raw[: opening.end()] + raw[end:]
+    keep, offset = _repeated_navigation(raw)
+    start = raw.find(b"<script", offset, offset + 16384)
+    if start >= 0 and (opening := _SCRIPT_OPEN.match(raw, start, start + 1024)):
+        end = raw.find(b"<", opening.end())
+        if (
+            end - opening.end() >= (len(raw) - offset + keep) // 2
+            and raw.startswith(b"</script>", end)
+            and _markup_boundary(raw, start, offset)
+        ):
+            return raw[:keep] + raw[offset : opening.end()] + raw[end:]
+    return raw[:keep] + raw[offset:] if offset else raw
 
 
 def extract_article(
@@ -252,7 +291,7 @@ def extract_article(
     if content_type == "text/plain":
         text = decode_html(raw, http_charset).strip()
         return (text[:max_length] if max_length > 0 else text) or None
-    compact = _compact_script(raw)
+    compact = _compact_markup(raw)
     was_compacted = compact is not raw
     text = decode_html(compact, http_charset)
     del compact

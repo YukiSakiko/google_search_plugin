@@ -58,13 +58,30 @@ class ArticleTests(unittest.TestCase):
             b"<script>" + b"a" * 4096 + b"<section></script>",
             script[:-9],
         ):
-            self.assertIs(html._compact_script(source), source)
+            self.assertIs(html._compact_markup(source), source)
         self.assertEqual(html.extract_article(script, "utf-8", "", 0, "text/plain"), script.decode("ascii"))
         with patch.object(html, "_article_extractor") as extract:
             extract.return_value.return_value = "表格说明" * 40
             source = b"<article><table><tr><td>42</td></tr></table></article>"
             self.assertEqual(html.extract_article(b"<body>" + script + source + b"</body>", None, "", 4), "表格说明")
             extract.assert_called_once()
+
+    def test_repeated_navigation_keeps_different_blocks_and_interleaved_text(self):
+        nav = b"<aside><span>Navigation</span></aside>"
+        different = b"<aside><span>Different label</span></aside>"
+        source = b"<body>" + nav * 377 + different + b"<div>first</div>" + nav + b"<div>last</div></body>"
+        self.assertEqual(html._compact_markup(source), source.replace(nav * 377, nav))
+        result = html.extract_article(source, "utf-8", "", 3000)
+        self.assertIn("first", result)
+        self.assertIn("last", result)
+        self.assertNotIn("Navigation", result)
+        self.assertNotIn("Different label", result)
+        distinct = b"".join(b"<aside><span>%d</span></aside>" % i for i in range(500))
+        source = b"<body>" + distinct + b"<main>visible</main></body>"
+        self.assertEqual(html.extract_article(source, "utf-8", "", 3000), "visible")
+        self.assertLess(len(html._compact_markup(source)), 128)
+        for source in (b"<textarea>" + nav * 300 + b"</textarea>", (different + b"<section>keep</section>") * 300):
+            self.assertIs(html._compact_markup(source), source)
 
     def test_simple_semantic_article_uses_only_declared_paragraphs(self):
         source = (
