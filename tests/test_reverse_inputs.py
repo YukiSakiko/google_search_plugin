@@ -2,9 +2,7 @@
 
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
-import asyncio
 import base64
-import socket
 import unittest
 
 from yarl import URL
@@ -24,9 +22,8 @@ PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4
 
 class DownloadTests(unittest.IsolatedAsyncioTestCase):
     async def test_resolution_rejects_mixed_public_and_nonpublic_answers(self):
-        records = [(socket.AF_INET, socket.SOCK_STREAM, 0, "", (ip, 443)) for ip in ("1.1.1.1", "127.0.0.1")]
         with (
-            patch.object(asyncio.get_running_loop(), "getaddrinfo", AsyncMock(return_value=records)),
+            patch.object(public_fetch, "_resolve_addresses", return_value=["1.1.1.1", "127.0.0.1"]),
             self.assertRaisesRegex(public_fetch.PublicFetchError, "不是公网"),
         ):
             await public_fetch._public_addresses(URL("https://example.org/image"))
@@ -143,7 +140,9 @@ class ReverseInputsTests(unittest.IsolatedAsyncioTestCase):
         for ttl in (0, 15, 3600):
             with self.subTest(ttl=ttl):
                 pipeline = self.pipeline(ttl)
-                pipeline.download_image_url = AsyncMock(return_value=public_fetch.PublicResource(PNG, "image/png", None))
+                pipeline.download_image_url = AsyncMock(
+                    return_value=public_fetch.PublicResource(PNG, "image/png", None)
+                )
                 pipeline.search_raw = AsyncMock(return_value=ReverseImageOutput(engine="bing", ai_overview="ok"))
                 clock = SimpleNamespace(monotonic=MagicMock(return_value=0))
                 with patch("plugins.google_search_plugin.core.cache.time", clock):

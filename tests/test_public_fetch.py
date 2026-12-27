@@ -19,10 +19,10 @@ class AddressTests(unittest.IsolatedAsyncioTestCase):
     async def test_third_party_contents_only_receives_public_addresses(self):
         for url in ("javascript:alert(1)", "http://127.0.0.1/private", "https://user@host/"):
             self.assertFalse(await public.is_public_destination(url))
-        records = [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("1.1.1.1", 443))]
-        with patch.object(asyncio.get_running_loop(), "getaddrinfo", AsyncMock(return_value=records)):
+        records = ["1.1.1.1"]
+        with patch.object(public, "_resolve_addresses", return_value=records):
             self.assertTrue(await public.is_public_destination("https://example.org/"))
-            records.append((socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", 443)))
+            records.append("127.0.0.1")
             self.assertFalse(await public.is_public_destination("https://example.org/"))
 
     async def test_literal_addresses_blocked_before_connecting_even_with_proxy(self):
@@ -51,17 +51,14 @@ class AddressTests(unittest.IsolatedAsyncioTestCase):
                     factory.return_value.__aenter__.return_value.get.assert_not_called()
 
     async def test_resolver_keeps_only_verified_dual_stack_records_and_rejects_mixed_answers(self):
-        records = [
-            (socket.AF_INET6, socket.SOCK_STREAM, 0, "", ("2606:4700:4700::1111", 443, 0, 0)),
-            (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("1.1.1.1", 443)),
-        ]
+        records = ["2606:4700:4700::1111", "1.1.1.1"]
         resolver = public._PublicResolver()
-        with patch.object(asyncio.get_running_loop(), "getaddrinfo", AsyncMock(return_value=records)) as dns:
+        with patch.object(public, "_resolve_addresses", return_value=records) as dns:
             result = await resolver.resolve("example.com", 443)
             self.assertEqual([record["host"] for record in result], ["2606:4700:4700::1111", "1.1.1.1"])
             self.assertEqual([record["family"] for record in result], [socket.AF_INET6, socket.AF_INET])
             self.assertTrue(all(record["flags"] & socket.AI_NUMERICHOST for record in result))
-            records.append((socket.AF_INET, socket.SOCK_STREAM, 0, "", ("169.254.169.254", 443)))
+            records.append("169.254.169.254")
             with self.assertRaisesRegex(public.PublicFetchError, "不是公网"):
                 await resolver.resolve("example.com", 443)
             self.assertEqual(dns.await_count, 2)

@@ -11,6 +11,7 @@ import ipaddress
 import logging
 import re
 import socket
+import sys
 
 from yarl import URL
 import aiohttp
@@ -101,10 +102,18 @@ def _check_target(url: URL) -> str:
     return host
 
 
+async def _resolve_addresses(host: str) -> list[str]:
+    if sys.platform == "win32":
+        from ..core.windows_dns import resolve
+
+        return await resolve(host)
+    records = await asyncio.get_running_loop().getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    return [sockaddr[0] for _, _, _, _, sockaddr in records]
+
+
 async def _public_addresses(url: URL) -> list[str]:
-    host = _check_target(url)
-    records = await asyncio.get_running_loop().getaddrinfo(host, url.port, type=socket.SOCK_STREAM)
-    addresses = list(dict.fromkeys(_check_ip(sockaddr[0]) for _, _, _, _, sockaddr in records))
+    records = await _resolve_addresses(_check_target(url))
+    addresses = list(dict.fromkeys(_check_ip(ip) for ip in records))
     if not addresses:
         raise PublicFetchError("无法解析公网地址")
     return addresses
