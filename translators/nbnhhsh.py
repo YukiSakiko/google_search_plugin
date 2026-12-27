@@ -2,22 +2,27 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 import asyncio
 import json
-from dataclasses import dataclass
-from typing import Any
 
 import aiohttp
 
 from ..core.cache import AsyncTTLCache
 from ..core.http import HttpTransport, read_limited, session_scope
 
+if TYPE_CHECKING:
+    from ..config import TranslationSection
+
+_RETRYABLE_STATUSES = frozenset({429, 500, 502, 503, 504})
+
 
 class TranslatorAPIError(RuntimeError):
     """翻译服务故障，不应写入未查到释义的缓存。"""
 
 
-@dataclass(slots=True)
+@dataclass(frozen=True, slots=True)
 class TranslationResult:
     query: str
     translations: list[str]
@@ -45,16 +50,27 @@ def _translations(payload: bytes) -> tuple[str, ...]:
 class NbnhhshTranslator:
     name = "nbnhhsh"
 
-    def __init__(self, config: dict[str, Any] | None = None, *, transport: HttpTransport | None = None) -> None:
-        config = config or {}
-        self.api_url = config.get("api_url", "https://lab.magiconch.com/api/nbnhhsh/guess")
-        self.timeout = max(1, min(60, config.get("timeout", 10)))
-        self.max_retries = max(1, min(5, config.get("max_retries", 3)))
-        self._proxy = config.get("proxy") or None
+    def __init__(
+        self,
+        config: TranslationSection | dict[str, Any] | None = None,
+        *,
+        transport: HttpTransport | None = None,
+        proxy: str | None = None,
+    ) -> None:
+        # 宿主直接传配置节，独立调用保留自定义地址和缓存选项。
+        options = config if isinstance(config, dict) else {}
+        if config is None or isinstance(config, dict):
+            self.timeout = max(1, min(60, options.get("timeout", 10)))
+            self.max_retries = max(1, min(5, options.get("max_retries", 3)))
+        else:
+            self.timeout = config.timeout_seconds
+            self.max_retries = config.max_retries
+        self.api_url = options.get("api_url", "https://lab.magiconch.com/api/nbnhhsh/guess")
+        self._proxy = proxy if proxy is not None else options.get("proxy") or None
         self._transport = transport
-        self._ttl = config.get("cache_ttl", 3600)
+        self._ttl = options.get("cache_ttl", 3600)
         self._cache = AsyncTTLCache[str, tuple[str, ...]](
-            maxsize=config.get("cache_size", 1000),
+            maxsize=options.get("cache_size", 1000),
             ttl=self._ttl,
             max_weight=1_000_000,
             weigh=lambda items: sum(map(len, items)),
@@ -79,8 +95,10 @@ class NbnhhshTranslator:
         return TranslationResult(query, list(values))
 
     async def _call_api(self, query: str) -> tuple[str, ...]:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.timeout
         try:
-            async with asyncio.timeout(self.timeout), session_scope(self._transport) as session:
+            async with asyncio.timeout_at(deadline), session_scope(self._transport) as session:
                 for attempt in range(self.max_retries):
                     delay = 0.25 * 2**attempt
                     try:
@@ -93,14 +111,14 @@ class NbnhhshTranslator:
                         ) as response:
                             if response.status == 200:
                                 return _translations(await read_limited(response, 128 * 1024))
-                            if response.status != 429 and response.status < 500:
+                            if response.status not in _RETRYABLE_STATUSES:
                                 raise TranslatorAPIError(f"翻译服务拒绝请求 (HTTP {response.status})")
                             retry_after = response.headers.get("Retry-After", "")
                             if retry_after.isdecimal():
                                 delay = max(delay, int(retry_after))
-                    except (aiohttp.ClientConnectionError, TimeoutError, aiohttp.ClientPayloadError):
+                    except (aiohttp.ClientError, TimeoutError):
                         pass
-                    if attempt + 1 >= self.max_retries or delay >= self.timeout:
+                    if attempt + 1 >= self.max_retries or loop.time() + delay >= deadline:
                         break
                     await asyncio.sleep(delay)
         except (TimeoutError, aiohttp.ClientError, ValueError):

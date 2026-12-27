@@ -4,6 +4,7 @@ import unittest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
+from plugins.google_search_plugin.config import TranslationSection
 from plugins.google_search_plugin.core.http import HttpTransport
 from plugins.google_search_plugin.translators import NbnhhshTranslator, TranslatorAPIError
 
@@ -57,6 +58,35 @@ class TranslatorTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result.translations, [])
                 self.assertTrue((await self.translator.translate(term)).cached)
         self.assertEqual(len(self.requests), 2)
+
+    async def test_only_listed_statuses_retry_and_failed_calls_leave_no_cache_entries(self):
+        for status in (501, 505, 508, 599):
+            with self.subTest(status=status):
+                term = str(status)
+                self.replies.extend([(status, {}), (200, [{"name": term, "trans": ["恢复"]}])])
+                with self.assertRaisesRegex(TranslatorAPIError, str(status)):
+                    await self.translator.translate(term)
+                result = await self.translator.translate(term)
+                self.assertEqual(result.translations, ["恢复"])
+                self.assertFalse(result.cached)
+        self.assertEqual(len(self.requests), 8)
+        for status in (500, 502, 504):
+            with self.subTest(status=status):
+                self.replies.extend([(status, {}), (200, [])])
+                self.assertEqual((await self.translator.translate(str(status))).translations, [])
+        self.assertEqual(len(self.requests), 14)
+
+    async def test_translation_section_and_explicit_proxy_reach_the_http_client(self):
+        config = TranslationSection(timeout_seconds=7, max_retries=1)
+        proxy = str(self.server.make_url("/")).rstrip("/")
+        client = NbnhhshTranslator(config, transport=self.transport, proxy=proxy)
+        self.addAsyncCleanup(client.aclose)
+        self.assertEqual(client.timeout, 7)
+        self.assertEqual(client.max_retries, 1)
+        client.api_url = "http://example.invalid/guess"
+        self.replies.append((200, [{"trans": ["代理"]}]))
+        self.assertEqual((await client.translate("ABC")).translations, ["代理"])
+        self.assertEqual(self.requests, [{"text": "abc"}])
 
     async def test_invalid_inputs_and_retry_ceiling(self):
         with self.assertRaises(ValueError):
