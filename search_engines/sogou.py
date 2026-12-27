@@ -21,6 +21,7 @@ from .html_base import HtmlSearchEngine, HtmlStatusError, css_class, image_url
 logger = logging.getLogger(__name__)
 _BASE = "https://www.sogou.com"
 _LINK_HOSTS = frozenset({"sogou.com", "www.sogou.com", "m.sogou.com"})
+_REDIRECT_TIMEOUT = 3.0
 _CARDS = etree.XPath(f"//div[{css_class('vrwrap')} or {css_class('rb')}]")
 _TITLE = etree.XPath("(.//h3//a[@href])[1]")
 _SNIPPET = etree.XPath(f"(.//div[{css_class('fz-mid')} and {css_class('p')}] | .//*[{css_class('txt-box')}]//p)[1]")
@@ -107,12 +108,18 @@ class SogouEngine(HtmlSearchEngine):
             return []
         limit = self._limit(num_results)
         results = []
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.TIMEOUT
         try:
-            async with asyncio.timeout(self.TIMEOUT):
+            async with asyncio.timeout_at(deadline):
                 html = await self._get_next_page(query.strip())
                 results = await self._parse_in_worker(self._parse_page_results, html, limit)
                 del html
-                await asyncio.gather(*(self._resolve(result) for result in results))
+                # 跳转解析是可选步骤。提前结束，避免引擎链到期时连同已取得的结果一起取消。
+                remaining = deadline - loop.time()
+                if results and remaining > 0:
+                    async with asyncio.timeout(min(_REDIRECT_TIMEOUT, remaining / 2)):
+                        await asyncio.gather(*(self._resolve(result) for result in results))
         except (OSError, ValueError) as exc:
             if not results and self.config.get("_raise_api_errors"):
                 raise

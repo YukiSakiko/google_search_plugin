@@ -3,7 +3,9 @@ import json
 import unittest
 from unittest.mock import AsyncMock, patch
 
+from plugins.google_search_plugin.config import EnginesSection, SearchBackendSection
 from plugins.google_search_plugin.core.workers import WorkerPool
+from plugins.google_search_plugin.pipelines.engine_chain import EngineChain
 from plugins.google_search_plugin.search_engines.sogou import SogouEngine
 
 
@@ -110,6 +112,46 @@ class SogouTests(unittest.IsolatedAsyncioTestCase):
             rows = await asyncio.wait_for(self.engine.search("query", 0), 1)
         self.assertTrue(cancelled.is_set())
         self.assertEqual([row.title for row in rows], ["1", "2"])
+
+    async def test_engine_chain_keeps_ready_results_when_redirect_stalls(self):
+        backend = SearchBackendSection(engine_order=["sogou"], timeout=1)
+        chain = EngineChain(EnginesSection(sogou_enabled=True), backend, workers=self.workers)
+        cancelled = asyncio.Event()
+
+        async def stalled(url):
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+
+        page = card("/link?url=1", "第一条") + card("https://site.example/", "第二条")
+        with (
+            patch.object(chain.sogou, "_get_next_page", return_value=page),
+            patch.object(chain.sogou, "_parse_sogou_redirect", side_effect=stalled),
+        ):
+            response = await chain.search_with_fallback("query", 2)
+        self.assertTrue(cancelled.is_set())
+        self.assertEqual(response.engine, "sogou")
+        self.assertEqual(
+            [row.url for row in response.results], ["https://www.sogou.com/link?url=1", "https://site.example/"]
+        )
+
+    async def test_external_cancellation_while_resolving_does_not_return_partial_results(self):
+        started = asyncio.Event()
+
+        async def stalled(url):
+            started.set()
+            await asyncio.Future()
+
+        with (
+            patch.object(self.engine, "_get_next_page", return_value=card("/link?url=1", "第一条")),
+            patch.object(self.engine, "_parse_sogou_redirect", side_effect=stalled),
+        ):
+            task = asyncio.create_task(self.engine.search("query", 2))
+            await asyncio.wait_for(started.wait(), 2)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
 
     async def test_images_filter_before_limit_and_always_return_list(self):
         body = json.dumps(
