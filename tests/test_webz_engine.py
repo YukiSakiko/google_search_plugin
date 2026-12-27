@@ -41,6 +41,17 @@ class WebzEngineTests(unittest.IsolatedAsyncioTestCase):
         os.environ.pop("WEBZ_API_TOKEN", None)
         self.addCleanup(self._env.stop)
 
+    def test_filter_lists_preserve_order_and_skip_invalid_or_blank_entries(self):
+        for values, expected in (
+            (None, []),
+            (" a ", ["a"]),
+            ({"bad": "input"}, []),
+            (["  a", " ", "b", "a", " b", ""], ["a", "b"]),
+            (["  a", None, "b", 12, {}, [], True, "", "a"], ["a", "b"]),
+        ):
+            with self.subTest(values=values):
+                self.assertEqual(WebzEngine({"domains": values}).domains, expected)
+
     async def test_missing_token_does_not_call_the_network(self) -> None:
         engine = WebzEngine({})
         self.assertFalse(engine.has_api_keys())

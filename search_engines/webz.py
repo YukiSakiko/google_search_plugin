@@ -119,7 +119,13 @@ class WebzEngine(JsonApiEngine):
             value = [value]
         if not isinstance(value, list):
             return []
-        return list(dict.fromkeys(token for item in value if isinstance(item, str) and (token := item.strip())))
+        try:
+            tokens = dict.fromkeys(map(str.strip, value))
+        except TypeError:
+            # 独立调用允许混合列表，只保留其中的文本。
+            tokens = dict.fromkeys(item.strip() for item in value if isinstance(item, str))
+        tokens.pop("", None)
+        return list(tokens)
 
     @staticmethod
     def _clean_token(value: Any, *, lower: bool) -> str:
