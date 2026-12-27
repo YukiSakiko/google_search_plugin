@@ -7,9 +7,26 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 from plugins.google_search_plugin.core.http import HttpTransport, ResponseTooLarge, read_limited, session_scope
+from plugins.google_search_plugin.tools.http_timing import connection_trace
 
 
 class TransportTests(unittest.IsolatedAsyncioTestCase):
+    async def test_trace_distinguishes_new_connections_from_reused_sockets(self):
+        events = []
+        transport = HttpTransport(trace_configs=[connection_trace(events)])
+        self.addAsyncCleanup(transport.aclose)
+        for _ in range(2):
+            async with transport.session().get(self.server.make_url("/?secret=hidden")) as response:
+                await read_limited(response)
+        first, reused = events
+        self.assertFalse(first["reuse"])
+        self.assertIsNotNone(first["connection_ms"])
+        self.assertIsNone(first["tcp_ms"])
+        self.assertTrue(reused["reuse"])
+        for field in ("dns_ms", "connection_ms", "tcp_ms", "tls_ms"):
+            self.assertEqual(reused[field], 0)
+        self.assertNotIn("secret", str(events))
+
     async def asyncSetUp(self):
         self.connections = []
 

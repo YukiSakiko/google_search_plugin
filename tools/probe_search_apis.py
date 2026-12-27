@@ -13,12 +13,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-import aiohttp
-
 if __package__:
     from ._bootstrap import bootstrap_plugin
+    from .http_timing import connection_trace
 else:
     from _bootstrap import bootstrap_plugin
+    from http_timing import connection_trace
 
 bootstrap_plugin()
 
@@ -63,7 +63,8 @@ async def probe(provider: str, key: str | list[str], args: argparse.Namespace) -
     plugin.set_plugin_config(config)
 
     requests = []
-    trace = aiohttp.TraceConfig()
+    connections = []
+    trace = connection_trace(connections)
 
     async def on_request_end(_session, _context, params):
         requests.append({"status": params.response.status})
@@ -81,6 +82,7 @@ async def probe(provider: str, key: str | list[str], args: argparse.Namespace) -
         return response
 
     cache_hit = cache_ms = None
+    pool_verified = False if getattr(args, "check_pool", False) else None
     try:
         await plugin.on_load()
         runtime = plugin._runtime
@@ -106,6 +108,14 @@ async def probe(provider: str, key: str | list[str], args: argparse.Namespace) -
                 repeated = await plugin.handle_web_search(question=args.query)
                 cache_ms = round((time.perf_counter() - start) * 1000, 3)
                 cache_hit = result == repeated and len(requests) == before and len(searches) == 1
+            if pool_verified is False and found:
+                runtime.search.clear_cache()
+                before = len(connections)
+                warm = await plugin.handle_web_search(question=args.query)
+                pool_verified = bool(
+                    warm.get("success") and len(connections) > before
+                    and connections[-1]["reuse"] and 200 <= connections[-1]["status"] < 300
+                )
     finally:
         await plugin.on_unload()
 
@@ -123,6 +133,7 @@ async def probe(provider: str, key: str | list[str], args: argparse.Namespace) -
         and not crawl.await_count
         and not llm.await_count
         and cache_hit is not False
+        and pool_verified is not False
     )
     # 不输出网页标题、签名链接、搜索词或异常原文。
     return {
@@ -130,6 +141,8 @@ async def probe(provider: str, key: str | list[str], args: argparse.Namespace) -
         "search_type": args.search_type if provider == "exa" else None,
         "success": success,
         "requests": requests,
+        "connections": connections,
+        "pool_verified": pool_verified,
         "elapsed_seconds": round(elapsed, 3),
         "result_count": len(found),
         "dated_results": sum(bool(r.published_at) for r in found),
@@ -154,6 +167,7 @@ async def main() -> int:
     parser.add_argument("--engine-options", default="{}", help="仅传非敏感的引擎选项 JSON")
     parser.add_argument("--config", type=Path, help="从指定 TOML 读取所选引擎的密钥和代理")
     parser.add_argument("--check-cache", action="store_true", help="首次命中后重复同一请求并检验缓存")
+    parser.add_argument("--check-pool", action="store_true", help="清除结果缓存并额外请求一次，验证连接复用，可能消耗额度")
     args = parser.parse_args()
     providers = ("anysearch", "exa") if args.provider == "both" else (args.provider,)
     try:
