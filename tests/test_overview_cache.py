@@ -16,7 +16,7 @@ class LensOverviewCacheTests(unittest.IsolatedAsyncioTestCase):
         pipe = reverse.ReverseImagePipeline(
             reverse_cfg=ReverseImageSection(cache_ttl_seconds=ttl), backend_cfg=SearchBackendSection()
         )
-        pipe.download_image_url = AsyncMock(return_value=PNG)
+        pipe.download_image_url = AsyncMock(return_value=reverse.PublicResource(PNG, "image/png", None))
         return pipe
 
     async def test_overview_wait_reaches_lens_and_time_budgets(self):
@@ -47,16 +47,16 @@ class LensOverviewCacheTests(unittest.IsolatedAsyncioTestCase):
             links = await pipe.run(image_url="https://example.org/a")
             self.assertIn("未读取到 Google AI 概览", links)
             self.assertIn(MATCH.url, links)
-            clock.monotonic.return_value = 114.0
+            clock.monotonic.return_value = 159.0
             self.assertEqual(await pipe.run(image_url="https://example.org/b"), links)
             self.assertEqual(await pipe.run(image_bytes=PNG), links)
             pipe.search_raw.assert_awaited_once()
-            clock.monotonic.return_value = 115.0
+            clock.monotonic.return_value = 160.0
             full = await pipe.run(image_url="https://example.org/b")
             self.assertIn("New overview", full)
             self.assertNotIn("未读取到", full)
             self.assertEqual(pipe.search_raw.await_count, 2)
-            clock.monotonic.return_value = 190.0
+            clock.monotonic.return_value = 235.0
             self.assertEqual(await pipe.run(image_url="https://example.org/b"), full)
             self.assertEqual(pipe.download_image_url.await_count, 4)
             self.assertEqual(pipe.search_raw.await_count, 2)

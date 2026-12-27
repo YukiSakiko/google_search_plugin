@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable
 from contextvars import ContextVar
+from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
@@ -19,6 +20,7 @@ import asyncio
 import base64
 import binascii
 import logging
+import random
 import time
 
 from ..core.cache import AsyncTTLCache
@@ -34,7 +36,7 @@ from ..search_engines.reverse_image import (
     deduplicate_matches,
 )
 from ..search_engines.reverse_image.browser_runtime import authenticated_profile, default_profile_path
-from .public_fetch import MAX_IMAGE_BYTES, fetch_public_resource
+from .public_fetch import MAX_IMAGE_BYTES, PublicResource, fetch_public_resource
 
 if TYPE_CHECKING:
     from ..config import ReverseImageSection, SearchBackendSection
@@ -48,7 +50,8 @@ logger = logging.getLogger(__name__)
 
 _MAX_CACHE_ENTRIES = 128
 _URL_CACHE_MAX_SECONDS = 60
-_LINKS_ONLY_RETRIES = (15, 60, 120, 240, 480, 600)
+_LENS_RETRIES = (60, 120, 240, 480, 600)
+_BING_RETRIES = (15, *_LENS_RETRIES)
 _DEFAULT_PROFILE_DIR = Path(__file__).resolve().parent.parent / ".google_lens_profile"
 _DECODE_CHUNK = 128 * 1024
 
@@ -62,6 +65,31 @@ class _CacheEntry(NamedTuple):
 class _PreparedImage(NamedTuple):
     key: str
     upload: bytes
+
+
+class _UrlAlias(NamedTuple):
+    key: str
+    etag: str
+    last_modified: str
+    fresh_until: float
+    cache_control: str
+
+
+def _freshness(cache_control: str) -> int | None:
+    """链接可能随时换图，服务端指定更短的有效期时优先遵守。"""
+    seconds = _URL_CACHE_MAX_SECONDS
+    for item in cache_control.lower().split(","):
+        name, _, value = item.strip().partition("=")
+        if name == "no-store":
+            return None
+        if name == "no-cache":
+            seconds = 0
+        if name == "max-age":
+            try:
+                seconds = min(seconds, max(0, int(value.strip('"'))))
+            except ValueError:
+                seconds = 0
+    return seconds
 
 
 def _decode_image(data: str) -> bytes:
@@ -260,7 +288,7 @@ class ReverseImagePipeline:
         self._image_cache = AsyncTTLCache[str, _CacheEntry](
             maxsize=_MAX_CACHE_ENTRIES, max_inflight=4, max_weight=4_000_000, weigh=lambda entry: len(entry.text),
         )
-        self._url_alias_cache = AsyncTTLCache[str, str](maxsize=_MAX_CACHE_ENTRIES, ttl=_URL_CACHE_MAX_SECONDS)
+        self._url_alias_cache = AsyncTTLCache[str, _UrlAlias](maxsize=_MAX_CACHE_ENTRIES)
         self._url_flights = AsyncTTLCache[str, _CacheEntry](maxsize=0, max_inflight=4)
         self._retry_counts = AsyncTTLCache[str, int](maxsize=_MAX_CACHE_ENTRIES, ttl=1200)
         self._last_engine = ContextVar[str]("reverse_image_engine", default="")
@@ -286,12 +314,13 @@ class ReverseImagePipeline:
         self._url_alias_cache.clear()
         self._retry_counts.clear()
 
-    async def download_image_url(self, image_url: str) -> bytes:
-        response = await fetch_public_resource(
+    async def download_image_url(self, image_url: str, previous: _UrlAlias | None = None) -> PublicResource:
+        return await fetch_public_resource(
             image_url, proxy=self._backend.proxy, timeout=min(self._backend.content_timeout, 8),
             max_bytes=MAX_IMAGE_BYTES, image_only=True, pool=self._fetch_pool,
+            etag=previous.etag if previous else "", last_modified=previous.last_modified if previous else "",
+            **({"user_agent": random.choice(self._backend.user_agents)} if self._backend.user_agents else {}),
         )
-        return response.body
 
     async def _enrich_with_content_fetcher(self, output: ReverseImageOutput) -> None:
         """可选：抓取前 2 个关联页面的正文片段补充到结果中。"""
@@ -390,9 +419,10 @@ class ReverseImagePipeline:
                 ttl = self._cfg.cache_ttl_seconds
                 partial = _lens_links_only(output) or _bing_label_only(output)
                 if ttl > 0 and partial:
-                    attempts = self._retry_counts.get(key) or 0
-                    ttl = min(ttl, _LINKS_ONLY_RETRIES[attempts])
-                    self._retry_counts.put(key, min(attempts + 1, len(_LINKS_ONLY_RETRIES) - 1))
+                    retries = _LENS_RETRIES if output.engine == "google_lens" else _BING_RETRIES
+                    attempts = min(self._retry_counts.get(key) or 0, len(retries) - 1)
+                    ttl = min(ttl, retries[attempts])
+                    self._retry_counts.put(key, attempts + 1)
                 else:
                     self._retry_counts.pop(key)
                 return _CacheEntry(text, output.engine, ttl)
@@ -424,23 +454,50 @@ class ReverseImagePipeline:
         del raw_b64
         return await self._bounded_result(request)
 
+    def _remember_url(
+        self, alias: str, key: str, ttl: int, response: PublicResource, previous: _UrlAlias | None = None,
+    ) -> None:
+        control = response.cache_control or (previous.cache_control if previous else "")
+        seconds = _freshness(control)
+        self._url_alias_cache.pop(alias)
+        if seconds is None or ttl <= 0:
+            return
+        etag = response.etag or (previous.etag if previous else "")
+        modified = response.last_modified or (previous.last_modified if previous else "")
+        self._url_alias_cache.put(
+            alias, _UrlAlias(key, etag, modified, time.monotonic() + seconds, control),
+            ttl=ttl if etag or modified else min(ttl, seconds),
+        )
+
     async def _search_url(self, url: str) -> _CacheEntry:
         alias = compute_image_hash(url.encode())
-        key = self._url_alias_cache.get(alias)
-        if key and (entry := self._image_cache.get(key)):
-            return entry
+        previous = self._url_alias_cache.get(alias)
+        if previous:
+            # 结果自身的有效期仍以原图哈希为准，别名不能延长仅链接结果的重试时间。
+            entry = self._image_cache.get(previous.key)
+            if entry is None:
+                previous = None
+            elif previous.fresh_until > time.monotonic():
+                return entry
 
         async def load() -> _CacheEntry:
             async with self._slots:
-                image = await self.download_image_url(url)
-                prepared = await run_worker(_prepare, image, workers=self._workers)
-            del image
+                response = await self.download_image_url(url, previous)
+                if response.not_modified and previous:
+                    if cached := self._image_cache.get(previous.key):
+                        self._remember_url(alias, previous.key, cached.ttl, response, previous)
+                        return cached
+                    # 条件请求期间结果已经过期或被淘汰，需取回图片后重新识图。
+                    response = await self.download_image_url(url)
+                self._url_alias_cache.pop(alias)
+                prepared = await run_worker(_prepare, response.body, workers=self._workers)
+            metadata = replace(response, body=b"")
+            del response
             key = prepared.key
             request = self._search_cached(key, prepared, url)
             del prepared
             entry = await request
-            if entry.ttl > 0:
-                self._url_alias_cache.put(alias, key, ttl=min(_URL_CACHE_MAX_SECONDS, entry.ttl))
+            self._remember_url(alias, key, entry.ttl, metadata)
             return entry
 
         return await self._url_flights.get_or_create(alias, load)

@@ -84,7 +84,7 @@ class ReverseInputsTests(unittest.IsolatedAsyncioTestCase):
     async def test_invalid_inputs_do_not_reach_engines(self):
         pipeline = self.pipeline()
         pipeline.search_raw = AsyncMock()
-        pipeline.download_image_url = AsyncMock(return_value=b"not an image")
+        pipeline.download_image_url = AsyncMock(return_value=public_fetch.PublicResource(b"not an image", "", None))
         with self.assertRaises(ValueError):
             await pipeline.run(image_url="https://example.org/image")
         with self.assertRaises(ValueError):
@@ -130,7 +130,7 @@ class ReverseInputsTests(unittest.IsolatedAsyncioTestCase):
     async def test_bing_can_search_chat_images_without_yandex_and_distinguishes_empty_results(self):
         pipeline = self.pipeline()
         pipeline.bing.search = AsyncMock(return_value=ReverseImageOutput(engine="bing"))
-        pipeline.download_image_url = AsyncMock(return_value=PNG)
+        pipeline.download_image_url = AsyncMock(return_value=public_fetch.PublicResource(PNG, "image/png", None))
         self.assertIn("没有找到", await pipeline.run(image_bytes=PNG))
         pipeline.bing.search.assert_awaited_once_with(image_bytes=PNG, image_url="", max_results=8)
         self.assertIn("没有找到", await pipeline.run(image_url="https://example.org/photo"))
@@ -142,7 +142,7 @@ class ReverseInputsTests(unittest.IsolatedAsyncioTestCase):
         for ttl in (0, 15, 3600):
             with self.subTest(ttl=ttl):
                 pipeline = self.pipeline(ttl)
-                pipeline.download_image_url = AsyncMock(return_value=PNG)
+                pipeline.download_image_url = AsyncMock(return_value=public_fetch.PublicResource(PNG, "image/png", None))
                 pipeline.search_raw = AsyncMock(return_value=ReverseImageOutput(engine="bing", ai_overview="ok"))
                 clock = SimpleNamespace(monotonic=MagicMock(return_value=0))
                 with patch("plugins.google_search_plugin.core.cache.time", clock):

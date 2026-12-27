@@ -53,7 +53,7 @@ class ReverseBudgetTests(unittest.IsolatedAsyncioTestCase):
         pipe = reverse.ReverseImagePipeline(reverse_cfg=ReverseImageSection(), backend_cfg=SearchBackendSection())
         pipe._budget = 2.05
 
-        async def hang(url):
+        async def hang(url, previous=None):
             await asyncio.Future()
 
         pipe.download_image_url = hang

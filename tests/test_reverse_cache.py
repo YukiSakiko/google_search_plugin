@@ -37,7 +37,7 @@ class ReverseCacheTests(unittest.IsolatedAsyncioTestCase):
     def pipeline(self, **kwargs):
         pipe = reverse.ReverseImagePipeline(reverse_cfg=ReverseImageSection(**kwargs), backend_cfg=SearchBackendSection())
         pipe.search_raw = AsyncMock(return_value=ReverseImageOutput(engine="yandex", tags=["ok"]))
-        pipe.download_image_url = AsyncMock(return_value=PNG)
+        pipe.download_image_url = AsyncMock(return_value=reverse.PublicResource(PNG, "image/png", None))
         self.addAsyncCleanup(pipe.aclose)
         return pipe
 
@@ -81,17 +81,56 @@ class ReverseCacheTests(unittest.IsolatedAsyncioTestCase):
         await pipe.run(image_bytes=PNG)
         self.assertEqual(pipe.search_raw.await_count, 2)
 
-    async def test_partial_results_retry_quickly_once_then_back_off(self):
+    async def test_links_only_retry_after_one_minute_then_back_off(self):
         pipe = self.pipeline()
         pipe.search_raw.return_value = ReverseImageOutput(
             engine="google_lens", matches=[ReverseImageMatch("Result", "https://example.org")]
         )
         clock = SimpleNamespace(monotonic=MagicMock(return_value=0))
         with patch.object(cache, "time", clock):
-            for offset, expected in ((0, 1), (15, 2), (30, 2), (74, 2), (75, 3)):
+            for offset, expected in ((0, 1), (15, 1), (59, 1), (60, 2), (179, 2), (180, 3)):
                 clock.monotonic.return_value = offset
                 await pipe.run_from_base64(B64, "sample")
                 self.assertEqual(pipe.search_raw.await_count, expected)
+
+    async def test_revalidates_alias_then_refreshes_different_content_at_same_url(self):
+        pipe = self.pipeline()
+        del pipe.download_image_url
+        pipe._backend.user_agents = ["media-test"]
+        url = "https://example.org/same-image"
+        modified = "Wed, 21 Oct 2015 07:28:00 GMT"
+        resources = [
+            reverse.PublicResource(PNG, "image/png", None, '"v1"', modified, cache_control="no-cache"),
+            reverse.PublicResource(b"", "", None, not_modified=True),
+            reverse.PublicResource(PNG + b"new", "image/png", None, '"v2"', cache_control="max-age=30"),
+        ]
+        pipe.search_raw.side_effect = [
+            ReverseImageOutput(engine="bing", tags=["original"]),
+            ReverseImageOutput(engine="bing", tags=["modified"]),
+        ]
+        with patch.object(reverse, "fetch_public_resource", side_effect=resources) as fetch:
+            original = await pipe.run(image_url=url)
+            self.assertEqual(await pipe.run(image_url=url), original)
+            pipe.search_raw.assert_awaited_once()
+            updated = await pipe.run(image_url=url)
+            self.assertIn("modified", updated)
+            self.assertEqual(await pipe.run(image_url=url), updated)
+        self.assertEqual(fetch.await_count, 3)
+        for call in fetch.await_args_list[1:]:
+            self.assertEqual(call.kwargs["user_agent"], "media-test")
+            self.assertEqual(call.kwargs["etag"], '"v1"')
+            self.assertEqual(call.kwargs["last_modified"], modified)
+
+    async def test_no_store_never_reuses_url_or_validator(self):
+        pipe = self.pipeline()
+        pipe.download_image_url.return_value = reverse.PublicResource(
+            PNG, "image/png", None, '"private"', cache_control="private, no-store",
+        )
+        for _ in range(2):
+            await pipe.run(image_url="https://example.org/volatile")
+        self.assertFalse(pipe._url_alias_cache)
+        self.assertEqual(pipe.download_image_url.await_count, 2)
+        pipe.search_raw.assert_awaited_once()
 
     async def test_failure_does_not_fill_result_or_alias_and_can_be_retried(self):
         pipe = self.pipeline()
