@@ -1,9 +1,10 @@
+from io import BytesIO
+from random import Random
+from unittest.mock import patch
 import base64
 import struct
 import unittest
 import zlib
-from io import BytesIO
-from unittest.mock import patch
 
 from PIL import Image
 
@@ -45,6 +46,7 @@ class ImageMediaTests(unittest.TestCase):
             with patch.object(Image, "open", side_effect=error), self.assertRaises(ValueError) as caught:
                 media.verify_image_data(b"\xff\xd8\xff")
             self.assertIsNone(caught.exception.__cause__)
+            self.assertIsNone(caught.exception.__context__)
             self.assertEqual(str(caught.exception), "无法读取图片文件")
 
     def test_pixel_limit_applies_before_thumbnail(self):
@@ -69,6 +71,21 @@ class ImageMediaTests(unittest.TestCase):
         with Image.open(BytesIO(upload)) as image:
             self.assertEqual(image.size, (640, 1280))
             self.assertFalse(image.getexif())
+
+    def test_noisy_upload_is_strictly_limited_but_regular_search_keeps_the_original(self):
+        with Image.frombytes("RGB", (1600, 1600), Random(42).randbytes(1600 * 1600 * 3)) as image, BytesIO() as out:
+            image.save(out, "PNG")
+            original = out.getvalue()
+        self.assertGreater(len(original), 5 * 1024 * 1024)
+        upload = media.prepare_upload(original)
+        self.assertLess(len(upload), 250_000)
+        with Image.open(BytesIO(upload)) as result:
+            self.assertEqual((result.format, result.mode), ("JPEG", "RGB"))
+            self.assertLessEqual(max(result.size), 1280)
+            result.load()
+        encoded, mime = media.encode_image(original)
+        self.assertEqual(mime, "image/png")
+        self.assertEqual(base64.b64decode(encoded), original)
 
     def test_avif_compatibility_brand_must_belong_to_ftyp(self):
         prefix = b"\0\0\0\x14ftypmif1\0\0\0\0"

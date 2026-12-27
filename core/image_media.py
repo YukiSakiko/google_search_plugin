@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
+from io import BytesIO
+from math import sqrt
 import base64
 import hashlib
 import struct
 import zlib
-from io import BytesIO
 
 from PIL import Image, ImageOps
 
 _MAX_PIXELS = 64_000_000
 _UPLOAD_EDGE = 1280
 _UPLOAD_BYTES = 256_000
+_JPEG_TARGET = 250_000
 _AVIF_BRANDS = (b"avif", b"avis")
 
 
@@ -47,6 +49,21 @@ class _TooManyPixels(ValueError):
     pass
 
 
+def _encode_thumbnail(rgb: Image.Image) -> bytes:
+    """优先保留分辨率和质量。高噪声图按实际编码字节数估算下次缩放比例。"""
+    with BytesIO() as out:
+        while True:
+            rgb.save(out, "JPEG", quality=85)
+            size = out.tell()
+            if size < _JPEG_TARGET:
+                return out.getvalue()
+            # 文件头和图像细节不会严格按面积缩小，留出余量并保证每轮都缩小。
+            edge = max(1, int(max(rgb.size) * 0.95 * sqrt(_JPEG_TARGET / size)))
+            rgb.thumbnail((edge, edge), Image.Resampling.LANCZOS)
+            out.seek(0)
+            out.truncate()
+
+
 def _read_image(data: bytes, *, resize: bool) -> tuple[str, bytes]:
     mime, _ = detect_image_mime_and_ext(data)
     if not mime:
@@ -67,19 +84,20 @@ def _read_image(data: bytes, *, resize: bool) -> tuple[str, bytes]:
                     return mime, data
                 picture.thumbnail((_UPLOAD_EDGE, _UPLOAD_EDGE), Image.Resampling.LANCZOS)
                 ImageOps.exif_transpose(picture, in_place=True)
-                with BytesIO() as out:
-                    if picture.has_transparency_data:
-                        with picture.convert("RGBA") as rgba, Image.new("RGB", picture.size, "white") as rgb:
-                            rgb.paste(rgba, mask=rgba.getchannel("A"))
-                            rgb.save(out, "JPEG", quality=85)
-                    else:
-                        with picture.convert("RGB") as rgb:
-                            rgb.save(out, "JPEG", quality=85)
-                    return "image/jpeg", out.getvalue()
+                if picture.has_transparency_data:
+                    with picture.convert("RGBA") as rgba, Image.new("RGB", picture.size, "white") as rgb:
+                        rgb.paste(rgba, mask=rgba.getchannel("A"))
+                        return "image/jpeg", _encode_thumbnail(rgb)
+                if picture.mode == "RGB":
+                    return "image/jpeg", _encode_thumbnail(picture)
+                with picture.convert("RGB") as rgb:
+                    return "image/jpeg", _encode_thumbnail(rgb)
     except _TooManyPixels:
         raise
     except (OSError, SyntaxError, ValueError, struct.error, zlib.error, Image.DecompressionBombError):
-        raise ValueError("无法读取图片文件") from None
+        # 离开异常处理块再抛出，避免 __context__ 持有解码器的像素缓冲。
+        pass
+    raise ValueError("无法读取图片文件") from None
 
 
 def verify_image_data(data: bytes) -> str:
