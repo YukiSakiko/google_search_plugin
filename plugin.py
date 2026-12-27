@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import asyncio
-import logging
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
-from copy import deepcopy
 from functools import lru_cache
 from typing import Any
+import asyncio
+import json
+import logging
 
 from maibot_sdk import Command, MaiBotPlugin
 
@@ -43,12 +43,14 @@ class GoogleSearchPlugin(SearchTools, LensWidgets, MaiBotPlugin):
 
     @classmethod
     def build_config_schema(cls, **plugin_info: str) -> dict[str, Any]:
-        return deepcopy(cls._config_schema(tuple(sorted(plugin_info.items()))))
+        # 缓存 WebUI 实际接收的 JSON，每次解码得到独立的字段和选项，避免逐节点深拷贝。
+        return json.loads(cls._config_schema(tuple(sorted(plugin_info.items()))))
 
     @classmethod
     @lru_cache(maxsize=8)
-    def _config_schema(cls, info: tuple[tuple[str, str], ...]) -> dict[str, Any]:
-        return build_config_ui_schema(super().build_config_schema(**dict(info)))
+    def _config_schema(cls, info: tuple[tuple[str, str], ...]) -> str:
+        schema = build_config_ui_schema(super().build_config_schema(**dict(info)))
+        return json.dumps(schema, ensure_ascii=False, separators=(",", ":"))
 
     def get_default_config(self) -> dict[str, Any]:
         return build_legacy_upgrade_template(super().get_default_config())
