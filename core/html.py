@@ -6,6 +6,7 @@ import codecs
 import logging
 import re
 from functools import cache
+from html.parser import HTMLParser
 
 from lxml import etree
 from lxml import html as lxml_html
@@ -98,12 +99,75 @@ def parse_html(text: str) -> lxml_html.HtmlElement | None:
         return None
 
 
+class _TextComplete(Exception):
+    """片段的可见文字已经达到上限。"""
+
+
+class _FragmentParser(HTMLParser):
+    """知乎片段只需要可见文字，按标记分行，不能在任意输入分块处断行。"""
+
+    def __init__(self, limit: int) -> None:
+        super().__init__()
+        self.remaining = limit
+        self.hidden: list[str] = []
+        self.lines: list[str] = []
+        self.current: list[str] = []
+        self.width = 0
+
+    def _finish_line(self) -> None:
+        if self.current:
+            line = "".join(self.current).rstrip()
+            self.lines.append(line)
+            self.remaining -= len(line) + 1
+            self.current.clear()
+            self.width = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in _NOISE:
+            self.hidden.append(tag)
+        elif not self.hidden:
+            self._finish_line()
+
+    def handle_endtag(self, tag: str) -> None:
+        if self.hidden:
+            if tag == self.hidden[-1]:
+                self.hidden.pop()
+        else:
+            self._finish_line()
+
+    def handle_data(self, data: str) -> None:
+        if self.hidden:
+            return
+        if not self.current:
+            data = data.lstrip()
+        if not data:
+            return
+        room = self.remaining - self.width
+        if room > 0:
+            self.current.append(data[:room])
+            self.width += len(data)
+        if len(data) >= room and (visible := data.rstrip()) and len(visible) >= room:
+            raise _TextComplete
+
+
 def extract_fragment(text: str, max_length: int) -> str:
-    tree = parse_html(text)
-    if tree is None:
+    if not text:
         return ""
-    etree.strip_elements(tree, *_NOISE, with_tail=False)
-    return _text(tree, max_length)
+    parser = _FragmentParser(max_length if max_length > 0 else len(text) + 1)
+    offset = 0
+    try:
+        while offset < len(text):
+            # 未闭合脚本会留在解析器缓冲区，扩大分块避免反复扫描同一长段内容。
+            end = offset + max(4096, len(parser.rawdata))
+            parser.feed(text[offset:end])
+            offset = end
+        parser.close()
+    except _TextComplete:
+        return "\n".join([*parser.lines, "".join(parser.current)])[:max_length]
+    except (AssertionError, ValueError):
+        return ""
+    parser._finish_line()
+    return "\n".join(parser.lines)
 
 
 def _simple_article(body: lxml_html.HtmlElement, limit: int) -> str | None:

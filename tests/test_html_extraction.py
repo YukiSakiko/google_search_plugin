@@ -93,3 +93,18 @@ class ArticleTests(unittest.TestCase):
         self.assertEqual(html.extract_fragment("<p>完整的文字</p>", 2), "完整")
         self.assertEqual(html.extract_article("正文".encode(), None, "", -1), "正文")
         self.assertIsNone(html.parse_html("<br>" * 120001))
+
+    def test_fragment_stops_before_tail_and_preserves_split_entities(self):
+        class FirstBlockOnly(str):
+            def __getitem__(self, index):
+                if isinstance(index, slice) and index.stop > 4096:
+                    raise AssertionError("正文已足够，不应再读尾部")
+                return super().__getitem__(index)
+
+        long_paragraph = FirstBlockOnly("<p>" + "正文" * 100_000 + "</p>")
+        self.assertEqual(html.extract_fragment(long_paragraph, 3000), "正文" * 1500)
+        body = "字" * 4092 + "&amp;继续"
+        source = "<p>" + body + "<script>private</script>结束</p><nav><b>导航</b></nav><p>尾段</p>"
+        self.assertEqual(html.extract_fragment(source, 5000), "字" * 4092 + "&继续结束\n尾段")
+        source = "<p> 前 " + " " * 6000 + "</p><p> 后 </p>"
+        self.assertEqual(html.extract_fragment(source, 3), "前\n后")

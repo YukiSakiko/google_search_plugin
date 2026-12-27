@@ -77,6 +77,30 @@ class ZhihuTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(await self.extractor.fetch("https://zhuanlan.zhihu.com/p/12"))
                 req.assert_awaited_once()
 
+    async def test_bare_domain_is_normalized_before_cookie_request_and_after_redirect(self):
+        data = page({"entities": {"questions": {"42": {"title": "标题", "detail": "<p>说明</p>"}}}})
+        request = AsyncMock(side_effect=[(302, "https://zhihu.com/question/42/", b""), (200, "", data)])
+        with patch.object(self.extractor, "_request", request):
+            result = await self.extractor.fetch("http://zhihu.com/question/42")
+        self.assertEqual(result, "标题\n\n说明")
+        self.assertEqual(
+            [call.args[0] for call in request.await_args_list],
+            ["https://www.zhihu.com/question/42", "https://www.zhihu.com/question/42/"],
+        )
+
+    async def test_initial_data_decodes_only_the_payload(self):
+        class LimitedDecode(bytes):
+            def decode(self, *args, **kwargs):
+                raise AssertionError("不应解码整份页面")
+
+        data = page({"entities": {"articles": {"1": {"content": "<p>正文</p>"}}}})
+        body = LimitedDecode(b" " * 100_000 + data + b"\xff" * 100_000)
+        target = zhihu._parse_zhihu_target("https://zhuanlan.zhihu.com/p/1")
+        self.assertEqual(self.extractor._parse_page(target, body), "正文")
+        self.assertEqual(
+            self.extractor._extract_initial_data(data.decode()), self.extractor._extract_initial_data(data)
+        )
+
     async def test_client_disables_auto_redirects_and_caps_post_decompression_bytes(self):
         async def request(url, **kwargs):
             self.assertEqual(url, "https://www.zhihu.com/question/42")

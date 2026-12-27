@@ -16,9 +16,11 @@ from ..core.workers import WorkerPool, run_worker
 logger = logging.getLogger(__name__)
 _QUESTION_HOSTS = {"www.zhihu.com", "zhihu.com", "m.zhihu.com"}
 _ARTICLE_HOST = "zhuanlan.zhihu.com"
+_ZHIHU_HOSTS = _QUESTION_HOSTS | {_ARTICLE_HOST}
 _QUESTION = re.compile(r"/question/([0-9]+)(?:/answer/([0-9]+))?/?")
 _ARTICLE = re.compile(r"/p/([0-9]+)/?")
 _SCRIPT = re.compile(r"""<script\b[^>]{0,1024}\sid\s*=\s*['"]js-initialData['"][^>]{0,1024}>""", re.IGNORECASE)
+_SCRIPT_BYTES = re.compile(_SCRIPT.pattern.encode("ascii"), re.IGNORECASE)
 _MAX_ZHIHU_BYTES = 4 * 1024 * 1024
 
 
@@ -26,7 +28,7 @@ def is_zhihu_url(url: str) -> bool:
     if not is_http_url(url):
         return False
     parts = urlsplit(url)
-    return parts.hostname in _QUESTION_HOSTS | {_ARTICLE_HOST} and parts.port in (
+    return parts.hostname in _ZHIHU_HOSTS and parts.port in (
         None,
         443 if parts.scheme == "https" else 80,
     )
@@ -39,7 +41,7 @@ class _Target(NamedTuple):
 
 
 def _parse_zhihu_target(url: str) -> _Target | None:
-    if not is_zhihu_url(url):
+    if not isinstance(url, str) or ("/question/" not in url and "/p/" not in url) or not is_zhihu_url(url):
         return None
     parts = urlsplit(url)
     if parts.hostname == _ARTICLE_HOST:
@@ -88,7 +90,7 @@ class ZhihuExtractor:
         return bool(self._cookies) and not re.search(r"[\x00-\x1f\x7f]", self._cookies)
 
     def can_handle(self, url: str) -> bool:
-        return self.enabled and _parse_zhihu_target(url) is not None
+        return not self._closed and _parse_zhihu_target(url) is not None and self.enabled
 
     async def aclose(self) -> None:
         self._closed = True
@@ -97,10 +99,11 @@ class ZhihuExtractor:
             self._session = None
 
     async def fetch(self, url: str) -> str | None:
-        if self._closed or not self.enabled or not (target := _parse_zhihu_target(url)):
+        if self._closed or not (target := _parse_zhihu_target(url)) or not self.enabled:
             return None
         parts = urlsplit(url)
-        current = f"https://{parts.hostname}{parts.path}"
+        host = "www.zhihu.com" if parts.hostname == "zhihu.com" else parts.hostname
+        current = f"https://{host}{parts.path}"
         try:
             async with asyncio.timeout(self._timeout):
                 for _ in range(4):
@@ -110,7 +113,12 @@ class ZhihuExtractor:
                         if not redirect.startswith("https://") or _parse_zhihu_target(redirect) != target:
                             logger.warning("知乎跳转至登录页或未授权的地址，已停止访问")
                             return None
-                        current = redirect
+                        parts = urlsplit(redirect)
+                        current = (
+                            parts._replace(netloc="www.zhihu.com").geturl()
+                            if parts.hostname == "zhihu.com"
+                            else redirect
+                        )
                         continue
                     if status != 200:
                         logger.warning("知乎访问失败，HTTP %d", status)
@@ -155,8 +163,7 @@ class ZhihuExtractor:
         return response.status_code, response.headers.get("location", ""), bytes(data)
 
     def _parse_page(self, target: _Target, body: bytes) -> str | None:
-        text = body.decode("utf-8", errors="replace")
-        prefix = text[:16384].lower()
+        prefix = body[:16384].decode("utf-8", errors="replace").lower()
         if any(
             marker in prefix
             for marker in (
@@ -168,21 +175,26 @@ class ZhihuExtractor:
         ):
             logger.warning("知乎返回登录或验证页面")
             return None
-        data = self._extract_initial_data(text)
+        data = self._extract_initial_data(body)
         if not data:
             return None
         return self._extract_content(target, data["initialState"])
 
     @staticmethod
-    def _extract_initial_data(text: str) -> dict | None:
-        marker = text.find('id="js-initialData"')
-        start = text.rfind("<script", max(0, marker - 1024), marker) if marker >= 0 else -1
-        match = _SCRIPT.match(text, start) if start >= 0 else None
+    def _extract_initial_data(text: str | bytes) -> dict | None:
+        # 直接在响应字节中定位脚本，只解码 JSON；同时兼容独立调用传入的文本。
+        if isinstance(text, str):
+            marker, begin, end_tag, pattern = 'id="js-initialData"', "<script", "</script>", _SCRIPT
+        else:
+            marker, begin, end_tag, pattern = b'id="js-initialData"', b"<script", b"</script>", _SCRIPT_BYTES
+        index = text.find(marker)
+        start = text.rfind(begin, max(0, index - 1024), index) if index >= 0 else -1
+        match = pattern.match(text, start) if start >= 0 else None
         if not match:
-            match = _SCRIPT.search(text)
+            match = pattern.search(text)
         if not match:
             return None
-        end = text.find("</script>", match.end())
+        end = text.find(end_tag, match.end())
         if end < 0:
             return None
         try:
@@ -212,6 +224,8 @@ class ZhihuExtractor:
             return self._join(title, content) if content else None
 
         detail = extract_fragment(_text(question.get("detail")), self._max_length)
+        if detail and len(summary := self._join(title, detail)) >= self._max_length:
+            return summary
         by_question = _object(_object(state.get("question")).get("answers"))
         ids = _object(by_question.get(entity_id)).get("ids")
         content = ""
