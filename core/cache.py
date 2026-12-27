@@ -99,20 +99,17 @@ class AsyncTTLCache(Generic[K, V]):
             self._discard(key, data.pop(key))
         if self._closed or self._maxsize <= 0 or duration <= 0 or value is None:
             return
-        weight = self._weigh(value) if self._weigh else 1
-        if weight < 0:
-            weight = 0
+        weight = max(0, self._weigh(value)) if self._weigh else 1
         if self._max_weight is not None and weight > self._max_weight:
             return
         now = time.monotonic()
         if now >= self._next_expiry:
             self._expire(now)
         expires = now + duration
-        if expires < self._next_expiry:
-            self._next_expiry = expires
         group = self._expiry.get(duration)
         if group is None:
             group = self._expiry[duration] = OrderedDict()
+            self._next_expiry = min(self._next_expiry, expires)
         group[key] = expires
         data[key] = (value, expires, weight, duration)
         self._weight += weight

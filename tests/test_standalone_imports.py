@@ -29,6 +29,7 @@ assert not set(sys.modules).intersection({'curl_cffi', 'ddgs', 'playwright'})
             cwd=Path(__file__).resolve().parents[1],
             env={k: v for k, v in os.environ.items() if k != "PYTHONPATH"},
             capture_output=True,
+            check=False,
             timeout=15,
         )
         self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
