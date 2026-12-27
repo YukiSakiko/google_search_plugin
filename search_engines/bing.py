@@ -7,6 +7,8 @@ import json
 import logging
 import re
 import time
+from collections.abc import Iterator
+from html import unescape
 from typing import Any
 from urllib.parse import urlencode
 
@@ -36,6 +38,33 @@ _OTHER_TEXT = etree.XPath(
 )
 _ICONS = etree.XPath(f".//span[{css_class('algoSlug_icon')}]")
 _IMAGES = etree.XPath(f"//a[{css_class('iusc')}]")
+_IMAGE_TAG = re.compile(
+    r"""<!--.*?(?:-->|\Z)|<(?P<raw>script|style|textarea|title)\b.*?(?:</(?P=raw)\s*>|\Z)"""
+    r"""|<a(?P<attrs>\s(?:[^"'<>]++|"[^"]*"|'[^']*')*+)>""",
+    re.IGNORECASE | re.DOTALL,
+)
+_ATTRIBUTE = re.compile(r"""\s([\w:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>]+))""")
+
+
+def _image_metadata(html: str) -> Iterator[str]:
+    """只扫描锚点的属性，跳过注释和脚本里的同名字符串。"""
+    for match in _IMAGE_TAG.finditer(html):
+        attrs = match["attrs"]
+        if not attrs or "iusc" not in attrs:
+            continue
+        fields = {m[1].lower(): m[2] or m[3] or m[4] or "" for m in _ATTRIBUTE.finditer(attrs)}
+        if "iusc" in fields.get("class", "").split():
+            # 常见卡片只转义 JSON 双引号，含其他实体时仍按 HTML 规则解码一次。
+            value = fields.get("m", "").replace("&quot;", '"')
+            yield unescape(value) if "&" in value else value
+
+
+def _image_info(value: str) -> dict[str, Any]:
+    try:
+        meta = json.loads(value)
+    except (ValueError, RecursionError):
+        return {}
+    return meta if isinstance(meta, dict) else {}
 
 
 class BingEngine(HtmlSearchEngine):
@@ -142,17 +171,34 @@ class BingEngine(HtmlSearchEngine):
 
     @staticmethod
     def _parse_images(html: str, base: str, query: str, limit: int) -> list[dict[str, str]]:
+        if "iusc" not in html:
+            return []
+        results = []
+        seen = set()
+        for value in _image_metadata(html):
+            meta = _image_info(value)
+            image = image_url(meta.get("murl"), base)
+            if not image:
+                # 老页面把图片放在内部 img 标签里，按原始顺序从 DOM 重新读取。
+                break
+            if image in seen:
+                continue
+            seen.add(image)
+            raw_thumb = meta.get("turl")
+            thumb = image if raw_thumb == meta.get("murl") else image_url(raw_thumb, base) or image
+            results.append({"image": image, "title": tidy_text(meta.get("t")) or query, "thumbnail": thumb})
+            if len(results) >= limit:
+                return results
+        else:
+            return results
+
         root = parse_html(html)
         if root is None:
             return []
         results = []
         seen = set()
         for elem in _IMAGES(root):
-            try:
-                raw = json.loads(elem.get("m", "{}"))
-            except (ValueError, RecursionError):
-                raw = {}
-            meta = raw if isinstance(raw, dict) else {}
+            meta = _image_info(elem.get("m", "{}"))
             image = image_url(meta.get("murl"), base)
             title = tidy_text(meta.get("t"))
             if not image and (node := elem.find(".//img")) is not None:

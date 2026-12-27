@@ -83,6 +83,26 @@ class BingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(results[0], {"image": image, "title": "Photo", "thumbnail": image})
         self.assertEqual(results[1]["image"], "https://example.org/b.jpg")
 
+    def test_image_metadata_fast_path_honors_attribute_order_entities_and_result_limit(self):
+        def link(url, title):
+            fields = json.dumps({"t": title, "murl": url, "turl": "//thumb.example/1"})
+            return f'<a data-x=" > " m="{escape(fields)}" class="item iusc other"></a>'
+
+        first = "https://img.example/a?x=1&y=%26"
+        fake = link("https://fake.example/", "fake")
+        html = (
+            f'<!-- {fake} --><script>var card = {fake!r};</script>'
+            + link(first, 'A "B" & <C>')
+            + link(first, "duplicate")
+            + link("//img.example/b", "second")
+            + '<a class="iusc" m="broken"></a>'
+        )
+        with patch("plugins.google_search_plugin.search_engines.bing.parse_html", side_effect=AssertionError("DOM")):
+            rows = self.engine._parse_images(html, self.engine.base_urls[1], "q", 2)
+        self.assertEqual([r["image"] for r in rows], [first, "https://img.example/b"])
+        self.assertEqual(rows[0]["title"], 'A "B" & <C>')
+        self.assertEqual(rows[0]["thumbnail"], "https://thumb.example/1")
+
     async def test_external_cancellation_is_not_swallowed(self):
         with (
             patch.object(self.engine, "_get_next_page", side_effect=asyncio.CancelledError),
