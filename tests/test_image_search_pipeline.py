@@ -26,7 +26,7 @@ class ImageSearchTests(unittest.IsolatedAsyncioTestCase):
         pipeline = media.ImageSearchPipeline(
             engines_cfg=cfg.engines,
             backend_cfg=cfg.search_backend,
-            engine_chain=SimpleNamespace(get_engine=engines.__getitem__),
+            engine_chain=SimpleNamespace(get_optional_engine=engines.__getitem__),
         )
         self.addAsyncCleanup(pipeline.aclose)
         return pipeline
@@ -135,6 +135,11 @@ class ImageSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bing.search_images.await_count, 2)
         self.assertFalse(pipeline._image_history)
         self.assertFalse(pipeline._inflight_urls)
+
+    async def test_unavailable_optional_provider_does_not_stop_fallback(self):
+        pipeline = self.build(bing=None, sogou=engine("usable"))
+        with patch.object(media, "fetch_public_resource", return_value=IMAGE):
+            self.assertEqual((await pipeline.find_unique_image("cat")).engine, "sogou")
 
     async def test_two_calls_with_two_urls_download_concurrently_and_reserve_distinct_links(self):
         pipeline = self.build(bing=engine("a", "b"))

@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from ..config import EnginesSection, SearchBackendSection
     from ..core.http import HttpTransport
     from ..core.workers import WorkerPool
+    from ..search_engines.protocols import ImageSearchEngine
     from .public_fetch import PublicFetchPool
 
 logger = logging.getLogger(__name__)
@@ -191,18 +192,19 @@ class ImageSearchPipeline:
     async def _load_candidates(self, name: str, query: str) -> tuple[str, ...]:
         limit = image_candidate_limit(self._backend.max_results)
         try:
-            engine = self._chain.get_engine(name)
-            if name == "you_images" and not engine.has_api_keys():
+            provider = self._chain.get_optional_engine(name)
+            if provider is None or (ENGINE_SPECS[name].requires_key and not provider.has_api_keys()):
                 return ()
+            engine: ImageSearchEngine = provider
             async with asyncio.timeout(min(8, self._backend.timeout)):
                 rows = await engine.search_images(query, limit)
         except Exception as exc:  # noqa: BLE001 - 隔离第三方引擎故障，异常可能含代理凭据。
             logger.warning("%s 图片搜索失败：%s", name, type(exc).__name__)
             return ()
         urls: dict[str, None] = {}
-        for row in rows or ():
-            url = row.get("image") if isinstance(row, dict) else None
-            if isinstance(url, str) and len(url) <= 4096 and is_http_url(url):
+        for row in rows:
+            url = row.get("image", "")
+            if len(url) <= 4096 and is_http_url(url):
                 urls[url] = None
                 if len(urls) >= limit:
                     break
