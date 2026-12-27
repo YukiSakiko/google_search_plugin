@@ -313,9 +313,18 @@ class DownloadIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 await self.download(path)
 
     async def test_pool_refuses_requests_after_close(self):
+        trace = TraceConfig()
+        on_start = AsyncMock()
+        trace.on_request_start.append(on_start)
+        self.pool.add_trace(trace)
         await self.download("/body")
+        on_start.assert_awaited_once()
+        with self.assertRaises(RuntimeError):
+            self.pool.add_trace(TraceConfig())
         session = self.pool.session()
         await self.pool.aclose()
         self.assertTrue(session.closed)
+        with self.assertRaises(RuntimeError):
+            self.pool.add_trace(TraceConfig())
         with self.assertRaises(RuntimeError):
             await self.download("/body")

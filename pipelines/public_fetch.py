@@ -172,9 +172,15 @@ class PublicFetchPool:
     ) -> None:
         self.proxy = proxy or None
         self.strict_proxy_pinning = strict_proxy_pinning is not False or not self.proxy
-        self._trace_configs = trace_configs
+        self._trace_configs = list(trace_configs or ())
         self._session: aiohttp.ClientSession | None = None
         self._closed = False
+
+    def add_trace(self, trace: aiohttp.TraceConfig) -> None:
+        """独立诊断时在首次下载前挂载跟踪器。"""
+        if self._closed or self._session is not None:
+            raise RuntimeError("请在首次请求前注册 HTTP 跟踪器")
+        self._trace_configs.append(trace)
 
     def session(self) -> aiohttp.ClientSession:
         if self._closed:
