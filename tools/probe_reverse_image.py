@@ -1,5 +1,7 @@
 """Measure actual reverse-image tool calls with a public image and an isolated browser profile."""
 
+from pathlib import Path
+from types import SimpleNamespace
 import argparse
 import asyncio
 import base64
@@ -9,27 +11,28 @@ import logging
 import tempfile
 import time
 import tomllib
-from pathlib import Path
-from types import SimpleNamespace
 
 if __package__:
     from ._bootstrap import bootstrap_plugin
+    from .http_timing import connection_trace
 else:
     from _bootstrap import bootstrap_plugin
+    from http_timing import connection_trace
 
 bootstrap_plugin()
 
 from plugins.google_search_plugin.config import GoogleSearchPluginConfig
 from plugins.google_search_plugin.pipelines.public_fetch import MAX_IMAGE_BYTES
+from plugins.google_search_plugin.pipelines.reverse_image_pipeline import ReverseSearchOutcome
 from plugins.google_search_plugin.plugin import GoogleSearchPlugin
 
 PUBLIC_IMAGE = "https://www.python.org/static/community_logos/python-logo.png"
 
 
-async def measure(args, profile):
+async def measure(args: argparse.Namespace, profile: str) -> bool:
     cfg = GoogleSearchPluginConfig()
-    if args.public_file and args.public_file.stat().st_size > MAX_IMAGE_BYTES:
-        raise ValueError("图片超过 15 MiB")
+    if args.public_file and not 0 < args.public_file.stat().st_size <= MAX_IMAGE_BYTES:
+        raise ValueError("图片为空或超过 15 MiB")
     data = args.public_file.read_bytes() if args.public_file else None
     if args.config:
         # Reuse only transport settings, never the bot's cookies or browser directory.
@@ -45,12 +48,15 @@ async def measure(args, profile):
             setattr(cfg.reverse_image, f"{name}_enabled", name == args.engine)
     plugin = GoogleSearchPlugin()
     plugin.set_plugin_config(cfg.model_dump())
-    # 模拟宿主返回的图片字段；两种输入都从真实 Tool 入口执行。
+    # 模拟已解析的宿主图片。文件读取、摘要和编码不计入每次 Tool 的处理时间。
+    image = {
+        "binary_hash": hashlib.sha256(data).hexdigest(),
+        "binary_data_base64": base64.b64encode(data).decode("ascii"),
+    } if data is not None else None
+    del data
+
     async def resolve_public_file(*_, **kwargs):
-        return {"success": True, "image": {
-            "binary_hash": hashlib.sha256(data).hexdigest(),
-            "binary_data_base64": base64.b64encode(data).decode("ascii"),
-        }}
+        return {"success": True, "image": image}
 
     plugin._set_context(SimpleNamespace(
         logger=logging.getLogger("probe"),
@@ -58,14 +64,78 @@ async def measure(args, profile):
     ))
     try:
         await plugin.on_load()
-        return await _measure_runs(plugin, args, data)
+        return await _measure_runs(plugin, args, image is not None)
     finally:
         await plugin.on_unload()
 
 
-async def _measure_runs(plugin, args, data):
-    pipe = plugin._runtime.reverse
+async def _trace_bing(engine, events: list[dict]) -> None:
+    """curl_cffi 的连接时点是从请求开始累加的微秒数。仅输出阶段耗时和 HTTP 状态。"""
+    from curl_cffi import CurlInfo
+
+    client = await engine._get_client()
+    client.curl_infos = [
+        CurlInfo.NUM_CONNECTS, CurlInfo.NAMELOOKUP_TIME_T, CurlInfo.CONNECT_TIME_T, CurlInfo.APPCONNECT_TIME_T,
+    ]
+    request = client.request
+
+    async def traced(*pos, **kw):
+        response = await request(*pos, **kw)
+        info = response.infos
+        dns = info[CurlInfo.NAMELOOKUP_TIME_T]
+        tcp = info[CurlInfo.CONNECT_TIME_T]
+        tls = info[CurlInfo.APPCONNECT_TIME_T]
+        events.append({
+            "status": response.status_code, "reuse": info[CurlInfo.NUM_CONNECTS] == 0,
+            "dns_ms": dns / 1000, "tcp_ms": max(tcp - dns, 0) / 1000,
+            "tls_ms": max(tls - tcp, 0) / 1000, "connection_ms": max(tcp, tls) / 1000,
+        })
+        return response
+
+    client.request = traced
+
+
+async def _measure_runs(plugin: GoogleSearchPlugin, args: argparse.Namespace, file_input: bool) -> bool:
+    runtime = plugin._runtime
+    if runtime is None:
+        raise RuntimeError("插件运行时没有加载")
+    traces = {"download": [], "provider": [], "bing": []}
+    runtime.fetch_pool.add_trace(connection_trace(traces["download"]))
+    runtime.transport.add_trace(connection_trace(traces["provider"]))
+    pipe = runtime.reverse
+    lens = await pipe.get_lens() if runtime.config.reverse_image.google_lens_enabled else None
     stages = {}
+    outcomes: list[ReverseSearchOutcome] = []
+    read_cache = pipe.cached_outcome
+    bounded = pipe._bounded_result
+    search = pipe._search_engine
+    bing_ready = False
+
+    def cached(key):
+        outcome = read_cache(key)
+        if outcome:
+            outcomes.append(outcome)
+        return outcome
+
+    async def observed_result(request):
+        outcome = await bounded(request)
+        outcomes.append(outcome)
+        return outcome
+
+    async def timed_engine(name, image_bytes, image_url):
+        nonlocal bing_ready
+        start = time.perf_counter()
+        try:
+            if name == "bing" and not bing_ready:
+                await _trace_bing(pipe.bing, traces["bing"])
+                bing_ready = True
+            return await search(name, image_bytes, image_url)
+        finally:
+            stages[name] = round(time.perf_counter() - start, 3)
+
+    pipe.cached_outcome = cached
+    pipe._bounded_result = observed_result
+    pipe._search_engine = timed_engine
 
     def observe(obj, name, label):
         original = getattr(obj, name)
@@ -80,36 +150,39 @@ async def _measure_runs(plugin, args, data):
         setattr(obj, name, timed)
 
     observe(pipe, "download_image_url", "download")
-    observe(pipe.google_lens, "_ensure_context", "browser_ready")
-    for engine in ("google_lens", "yandex", "bing"):
-        observe(getattr(pipe, engine), "search", engine)
+    if lens is not None:
+        observe(lens, "_ensure_context", "browser_ready")
     ok = True
     for label in ["cold"] + ["warm"] * args.warm_runs + ["repeat"]:
         if label == "warm":
             pipe.clear_cache()
         stages.clear()
-        reused = pipe.google_lens._context is not None
-        cooling = pipe.google_lens.cooldown_remaining_seconds() > 0
+        outcomes.clear()
+        for events in traces.values():
+            events.clear()
+        reused = lens is not None and lens._context is not None
+        cooling = lens is not None and lens.cooldown_remaining_seconds() > 0
         start = time.perf_counter()
-        if data is None:
+        if not file_input:
             result = await plugin.handle_reverse_image_search(image_url=args.url)
         else:
             result = await plugin.handle_reverse_image_search(msg_id="public-image", stream_id="probe")
         elapsed = time.perf_counter() - start
         body = result.get("content", "")
         matched = bool(result.get("success")) and "【以图搜图结果】" in body
-        ran_search = any(name in stages for name in ("google_lens", "yandex", "bing"))
+        outcome = outcomes[-1] if matched and outcomes else None
         print(
             json.dumps(
                 {
                     "run": label,
                     "seconds": round(elapsed, 3),
                     "stages": stages,
+                    "connections": traces,
                     "matched": matched,
-                    "engine": pipe.last_engine if matched else None,
+                    "engine": outcome.engine if outcome else None,
                     "source_count": body.count("](") if matched else 0,
                     "google_ai_overview": matched and "\n### Google AI 概览\n" in body,
-                    "cache_hit": matched and not ran_search,
+                    "cache_hit": bool(outcome and outcome.from_cache),
                     "mentions_python": "python" in body.lower(),
                     "browser_already_open": reused,
                     "lens_in_cooldown": cooling,

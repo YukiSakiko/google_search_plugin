@@ -51,7 +51,8 @@ class LensWidgets:
             }
 
         async with self._use_runtime(browser=True) as runtime:
-            snap = await runtime.workers.run(runtime.reverse.google_lens.get_login_snapshot)
+            lens = await runtime.reverse.get_lens()
+            snap = await runtime.workers.run(lens.get_login_snapshot)
         state = snap["state"]
         active = bool(snap["active"])
         cooldown = int(snap["cooldown_remaining"])
@@ -104,7 +105,7 @@ class LensWidgets:
             if not (runtime.config.reverse_image.enabled and runtime.config.reverse_image.google_lens_enabled):
                 raise RuntimeError("请先开启以图搜图和 Google Lens")
             pipeline = runtime.reverse
-            lens = pipeline.google_lens
+            lens = await pipeline.get_lens()
             if action_id == "google_lens_login_start":
                 await lens.start_interactive_login()
             elif action_id == "google_lens_login_finish":

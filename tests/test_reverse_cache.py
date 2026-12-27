@@ -63,6 +63,29 @@ class ReverseCacheTests(unittest.IsolatedAsyncioTestCase):
         pipe.clear_cache()
         self.assertEqual(len(pipe._url_alias_cache) + len(pipe._image_cache), 0)
 
+    async def test_outcomes_keep_engine_and_cache_status_without_shared_state(self):
+        pipe = self.pipeline(google_lens_enabled=False)
+        first_url = "https://example.org/plain"
+        second_url = "https://example.org/other"
+        pipe.download_image_url.side_effect = lambda url, previous: reverse.PublicResource(
+            PNG + url.encode(), "image/png", None,
+        )
+
+        async def search(image_bytes, image_url):
+            self.assertFalse(image_bytes)
+            await asyncio.sleep(0)
+            engine = "bing" if image_url == first_url else "yandex"
+            return ReverseImageOutput(engine=engine, ai_overview=engine)
+
+        pipe.search_raw.side_effect = search
+        with patch.object(reverse, "prepare_upload", side_effect=AssertionError("公网链接无需缩图")):
+            first, second = await asyncio.gather(*(pipe.run_outcome(image_url=url) for url in (first_url, second_url)))
+            repeat = await pipe.run_outcome(image_url=first_url)
+        self.assertEqual((first.engine, second.engine, repeat.engine), ("bing", "yandex", "bing"))
+        self.assertFalse(first.from_cache or second.from_cache)
+        self.assertTrue(repeat.from_cache)
+        self.assertEqual(first.text, repeat.text)
+
     async def test_no_engines_or_invalid_base64_rejected_before_search(self):
         pipe = self.pipeline(google_lens_enabled=False, yandex_enabled=False, bing_enabled=False)
         with self.assertRaisesRegex(ValueError, "没有启用"):

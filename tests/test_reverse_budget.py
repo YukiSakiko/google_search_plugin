@@ -8,6 +8,24 @@ from plugins.google_search_plugin.search_engines.reverse_image import ReverseIma
 
 
 class ReverseBudgetTests(unittest.IsolatedAsyncioTestCase):
+    async def test_engine_construction_is_lazy_and_failure_is_isolated(self):
+        pipe = reverse.ReverseImagePipeline(reverse_cfg=ReverseImageSection(), backend_cfg=SearchBackendSection())
+        self.addAsyncCleanup(pipe.aclose)
+        self.assertTrue(set(vars(pipe)).isdisjoint({"google_lens", "yandex", "bing", "_profiles"}))
+        pipe.yandex.search = AsyncMock(return_value=ReverseImageOutput(engine="yandex", matches=[
+            ReverseImageMatch(str(n), f"https://example.org/{n}") for n in range(3)
+        ]))
+        with patch.object(pipe, "get_lens", side_effect=ImportError("login secret")) as lens:
+            with self.assertLogs(level="WARNING") as logs:
+                for _ in range(2):
+                    result = await pipe.search_raw(image_bytes=b"sample")
+                    self.assertEqual(result.engine, "yandex")
+            self.assertNotIn("login secret", str(logs.output))
+            lens.assert_awaited_once()
+        await pipe.aclose()
+        self.assertNotIn("bing", vars(pipe))
+        self.assertNotIn("google_lens", vars(pipe))
+
     def test_registered_budget_includes_enabled_stages(self):
         backend = SearchBackendSection(timeout=40, content_timeout=12)
         cfg = ReverseImageSection(fetch_content=True)

@@ -208,6 +208,8 @@ class BingVisualTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request.await_count, 2)
 
     async def test_real_curl_upload_isolates_cookies_limits_decoded_bytes_and_recovers_after_cancel(self):
+        from plugins.google_search_plugin.tools.probe_reverse_image import _trace_bing
+
         requests_seen = []
         started, resume = asyncio.Event(), asyncio.Event()
         payloads = {"star": _IMAGE + b"a", "smile": _IMAGE + b"b"}
@@ -258,6 +260,8 @@ class BingVisualTests(unittest.IsolatedAsyncioTestCase):
             patch.object(bing, "_MAX_PAGE_BYTES", 4096),
             patch.dict(sys.modules, {"playwright": None, "playwright.async_api": None}),
         ):
+            trace = []
+            await _trace_bing(engine, trace)
             task = asyncio.create_task(engine.search(image_url="https://example.org/stall"))
             try:
                 await asyncio.wait_for(started.wait(), 5)
@@ -275,3 +279,6 @@ class BingVisualTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(engine._client.cookies)
             self.assertEqual(requests_seen.count(("/images/search", None)), 4)
             self.assertEqual(len(requests_seen), 8)
+            self.assertTrue(any(item["reuse"] for item in trace))
+            self.assertTrue(all("status" in item and "tcp_ms" in item and "tls_ms" in item for item in trace))
+            self.assertNotIn("star", json.dumps(trace))
