@@ -24,13 +24,12 @@ _DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 _REDIRECTS = frozenset({301, 302, 303, 307, 308})
-_RAW_OPEN = re.compile(
-    r"<(!--|(?:s(?:cript|tyle)|t(?:itle|emplate|extarea)|noscript|iframe|xmp)\b)", re.IGNORECASE | re.ASCII
-)
-_RAW_CLOSE = {
-    tag: re.compile(rf"</{tag}\s*>", re.IGNORECASE)
-    for tag in ("script", "style", "noscript", "textarea", "title", "template", "iframe", "xmp")
-}
+_RAW_TAGS = ("script", "style", "noscript", "textarea", "title", "template", "iframe", "xmp")
+# 用首字母先排除大部分普通标签，避免每个节点都匹配全部分支。
+RAW_TAG_INITIALS = "".join(sorted({tag[0] for tag in _RAW_TAGS}))
+RAW_TAG_NAMES = "|".join(_RAW_TAGS)
+_RAW_OPEN = re.compile(rf"<(?=[!{RAW_TAG_INITIALS}])(!--|(?:{RAW_TAG_NAMES})\b)", re.IGNORECASE | re.ASCII)
+_RAW_CLOSE = {tag: re.compile(rf"</{tag}\s*>", re.IGNORECASE) for tag in _RAW_TAGS}
 _RAW_CLOSE["!--"] = re.compile("-->")
 
 

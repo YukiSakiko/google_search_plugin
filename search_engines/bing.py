@@ -17,7 +17,15 @@ from lxml import etree
 from ..core.html import parse_html
 from ..core.urls import decode_bing_redirect
 from .base import SearchResult, image_candidate_limit, tidy_text
-from .html_base import HtmlSearchEngine, HtmlStatusError, css_class, image_url, result_section
+from .html_base import (
+    RAW_TAG_INITIALS,
+    RAW_TAG_NAMES,
+    HtmlSearchEngine,
+    HtmlStatusError,
+    css_class,
+    image_url,
+    result_section,
+)
 from .registry import EngineInput
 
 logger = logging.getLogger(__name__)
@@ -39,9 +47,9 @@ _OTHER_TEXT = etree.XPath(
 _ICONS = etree.XPath(f".//span[{css_class('algoSlug_icon')}]")
 _IMAGES = etree.XPath(f"//a[{css_class('iusc')}]")
 _IMAGE_TAG = re.compile(
-    r"""<!--.*?(?:-->|\Z)|<(?P<raw>script|style|textarea|title|iframe|xmp|template|noscript)\b.*?(?:</(?P=raw)\s*>|\Z)"""
-    r"""|<a(?P<attrs>\s(?:[^"'<>]++|"[^"]*"|'[^']*')*+)>""",
-    re.IGNORECASE | re.DOTALL,
+    rf"<(?=[!{RAW_TAG_INITIALS}]|a\s)(?:!--.*?(?:-->|\Z)|(?P<raw>{RAW_TAG_NAMES})\b.*?(?:</(?P=raw)\s*>|\Z)"
+    r"""|a(?P<attrs>\s(?:[^"'<>]++|"[^"]*"|'[^']*')*+)>)""",
+    re.IGNORECASE | re.DOTALL | re.ASCII,
 )
 _ATTRIBUTE = re.compile(r"""\s([\w:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>]+))""")
 
