@@ -7,8 +7,9 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 from plugins.google_search_plugin.config import EnginesSection, SearchBackendSection
-from plugins.google_search_plugin.pipelines.engine_chain import EngineChain
+from plugins.google_search_plugin.pipelines.engine_chain import EngineChain, SearchResponse, search_time_budget
 from plugins.google_search_plugin.search_engines.base import SearchResult
+from plugins.google_search_plugin.search_engines.registry import EngineSpec
 from provider_http import response_context, session_context
 
 _CLOCK = "plugins.google_search_plugin.pipelines.engine_chain.monotonic"
@@ -23,6 +24,56 @@ def _make_chain() -> EngineChain:
 
 
 class CircuitBreakerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_deepseek_model_deadline_does_not_consume_the_other_engines_budget(self) -> None:
+        settings = EnginesSection(deepseek_enabled=True, deepseek_api_keys=["key"])
+        backend = SearchBackendSection(engine_order=["deepseek", "bing"], timeout=1)
+        for llm_timeout, expected in ((1, 45), (120, 120)):
+            self.assertEqual(search_time_budget(settings, backend, llm_timeout), 2 + expected)
+            self.assertEqual(EngineChain(settings, backend, llm_timeout_seconds=llm_timeout).deepseek.TIMEOUT, expected)
+        self.assertEqual(search_time_budget(EnginesSection(deepseek_enabled=True), backend), 2)
+        self.assertEqual(search_time_budget(settings, SearchBackendSection(engine_order=["bing"], timeout=1)), 2)
+        short = backend.model_copy(update={"timeout": 0.05})
+        chain = EngineChain(settings, short)
+
+        async def delayed_failure(*_args):
+            await asyncio.sleep(0.15)
+            raise OSError()
+
+        chain.deepseek.search = AsyncMock(side_effect=delayed_failure)
+        chain.bing.search = AsyncMock(return_value=_HITS)
+        self.assertEqual((await chain.search_with_fallback("query", 1)).engine, "bing")
+        chain.bing.search.assert_awaited_once()
+        self.assertEqual(chain._circuits["deepseek"].failures, 1)
+
+    async def test_unavailable_optional_engine_is_disabled_only_in_its_registry(self) -> None:
+        chain = _make_chain()
+        with (
+            patch.object(EngineSpec, "create", side_effect=ImportError("private-detail")) as create,
+            self.assertLogs("plugins.google_search_plugin", level="WARNING") as logs,
+        ):
+            for _ in range(2):
+                self.assertIsNone(chain.get_optional_engine("you_contents"))
+                self.assertIsNone(chain.get_optional_engine("anysearch"))
+            self.assertEqual(create.call_count, 2)
+            self.assertEqual((await chain.search_with_fallback("q", 1)).engine, "bing")
+        self.assertNotIn("private-detail", "".join(logs.output))
+        self.assertIsNotNone(_make_chain().get_optional_engine("anysearch"))
+
+    def test_delivery_mode_preserves_tuple_compatibility(self) -> None:
+        for name, mode in (
+            ("deepseek", "direct_answer"),
+            ("exa", "direct"),
+            ("webz", "direct"),
+            ("keenable", "direct"),
+            ("anysearch", "direct"),
+            ("tavily", "summarize"),
+            ("bing", "summarize"),
+        ):
+            response = SearchResponse(_HITS, name)
+            rows, provider = response
+            self.assertEqual((rows, provider), (_HITS, name))
+            self.assertEqual(response.delivery_mode, mode)
+
     async def test_consecutive_service_failures_back_off_and_recover_after_a_probe(self) -> None:
         chain = _make_chain()
         chain.anysearch.search = AsyncMock(side_effect=[OSError(), OSError(), TimeoutError(), OSError(), _HITS, _HITS])

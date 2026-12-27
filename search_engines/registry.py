@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-import json
+from copy import deepcopy
 from dataclasses import dataclass
 from importlib import import_module
 from typing import TYPE_CHECKING, Any
+
+from .protocols import DeliveryMode
 
 if TYPE_CHECKING:
     from ..config import EnginesSection, SearchBackendSection
@@ -17,7 +19,13 @@ class EngineSpec:
     module: str
     class_name: str
     requires_key: bool = False
-    direct: bool = False
+    delivery_mode: DeliveryMode = "summarize"
+    supports_topic: bool = False
+    allow_parallel: bool = False
+
+    @property
+    def direct(self) -> bool:
+        return self.delivery_mode == "direct"
 
     def load(self) -> type:
         return getattr(import_module(f".{self.module}", __package__), self.class_name)
@@ -28,18 +36,18 @@ class EngineSpec:
 
 # label 同时是 4.x 拖拽列表保存到 TOML 的值。
 ENGINE_SPECS = {
-    "deepseek": EngineSpec("DeepSeek", "deepseek", "DeepSeekEngine", requires_key=True),
-    "tavily": EngineSpec("Tavily", "tavily", "TavilyEngine", requires_key=True),
-    "webz": EngineSpec("Webz.io", "webz", "WebzEngine", requires_key=True, direct=True),
-    "anysearch": EngineSpec("AnySearch", "anysearch", "AnySearchEngine", direct=True),
-    "exa": EngineSpec("Exa", "exa", "ExaEngine", requires_key=True, direct=True),
-    "keenable": EngineSpec("Keenable", "keenable", "KeenableEngine", direct=True),
+    "deepseek": EngineSpec("DeepSeek", "deepseek", "DeepSeekEngine", requires_key=True, delivery_mode="direct_answer"),
+    "tavily": EngineSpec("Tavily", "tavily", "TavilyEngine", requires_key=True, supports_topic=True),
+    "webz": EngineSpec("Webz.io", "webz", "WebzEngine", requires_key=True, delivery_mode="direct"),
+    "anysearch": EngineSpec("AnySearch", "anysearch", "AnySearchEngine", delivery_mode="direct"),
+    "exa": EngineSpec("Exa", "exa", "ExaEngine", requires_key=True, delivery_mode="direct"),
+    "keenable": EngineSpec("Keenable", "keenable", "KeenableEngine", delivery_mode="direct"),
     "you": EngineSpec("You 搜索", "you", "YouSearchEngine", requires_key=True),
     "you_news": EngineSpec("You 新闻", "you", "YouLiveNewsEngine", requires_key=True),
-    "google": EngineSpec("Google", "google", "GoogleEngine"),
-    "bing": EngineSpec("Bing", "bing", "BingEngine"),
-    "duckduckgo": EngineSpec("DuckDuckGo", "duckduckgo", "DuckDuckGoEngine"),
-    "sogou": EngineSpec("搜狗", "sogou", "SogouEngine"),
+    "google": EngineSpec("Google", "google", "GoogleEngine", allow_parallel=True),
+    "bing": EngineSpec("Bing", "bing", "BingEngine", allow_parallel=True),
+    "duckduckgo": EngineSpec("DuckDuckGo", "duckduckgo", "DuckDuckGoEngine", allow_parallel=True),
+    "sogou": EngineSpec("搜狗", "sogou", "SogouEngine", allow_parallel=True),
     "you_contents": EngineSpec("You 正文", "you", "YouContentsClient", requires_key=True),
     "you_images": EngineSpec("You 图片", "you", "YouImagesEngine", requires_key=True),
 }
@@ -77,7 +85,7 @@ def build_engine_dict(
     elif engine_name == "duckduckgo" and cfg["timelimit"] == "none":
         cfg["timelimit"] = None
     elif engine_name == "anysearch":
-        cfg["params"] = json.loads(cfg["params"]) if cfg["params"] else {}
+        cfg["params"] = deepcopy(engines.anysearch_params_dict)
         if cfg["zone"] == "auto":
             cfg["zone"] = ""
     return cfg

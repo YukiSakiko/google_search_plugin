@@ -8,9 +8,8 @@ from dataclasses import dataclass
 from time import monotonic
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from ..search_engines.registry import (
-    ENGINE_SPECS,
-)
+from ..search_engines.protocols import DeliveryMode, SearchRequest
+from ..search_engines.registry import ENGINE_SPECS
 from ..search_engines.registry import (
     build_common_cfg as _build_common_cfg,
 )
@@ -26,6 +25,14 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 _BACKOFF_SECONDS = (60, 120, 300)
+
+
+def search_time_budget(engines: EnginesSection, backend: SearchBackendSection, llm_timeout_seconds: int = 45) -> int:
+    """普通引擎仍共用原有总时限，只有配置可用的 DeepSeek 才预留单独的模型调用时间。"""
+    budget = min(2 * backend.timeout, 45)
+    if engines.deepseek_enabled and engines.deepseek_api_keys and "deepseek" in backend.engine_ids:
+        budget += max(45, llm_timeout_seconds)
+    return budget
 
 
 @dataclass(slots=True)
@@ -63,6 +70,11 @@ class SearchResponse(NamedTuple):
     engine: str
 
     @property
+    def delivery_mode(self) -> DeliveryMode:
+        """保留原有 (results, engine) 解包方式，按本次命中的引擎选择交付方式。"""
+        return ENGINE_SPECS[self.engine].delivery_mode if self.engine else "summarize"
+
+    @property
     def inline_answer(self) -> str | None:
         """Tavily 和 DeepSeek 将本次生成的摘要放在来源列表之前。"""
         if self.results and self.results[0].rank == -1:
@@ -78,11 +90,13 @@ class EngineChain:
         engines: EnginesSection,
         backend: SearchBackendSection,
         *,
+        llm_timeout_seconds: int = 45,
         transport: HttpTransport | None = None,
         workers: WorkerPool | None = None,
     ) -> None:
         self._engines_cfg = engines
         self._backend_cfg = backend
+        self._deepseek_timeout = max(45, llm_timeout_seconds)
         self._common = _build_common_cfg(backend)
         if transport is not None:
             self._common["_transport"] = transport
@@ -90,6 +104,7 @@ class EngineChain:
             self._common["_workers"] = workers
         self._circuits = {name: _Circuit() for name in backend.engine_ids if getattr(engines, f"{name}_enabled")}
         self._instances: dict[str, Any] = {}
+        self._unavailable: set[str] = set()
 
     def get_engine(self, name: str) -> Any:
         if name not in self._instances:
@@ -99,8 +114,23 @@ class EngineChain:
                 config["_raise_api_errors"] = True
             if name == "you_contents":
                 config["timeout"] = self._backend_cfg.content_timeout
+            elif name == "deepseek":
+                config["timeout"] = self._deepseek_timeout
             self._instances[name] = spec.create(config)
         return self._instances[name]
+
+    def get_optional_engine(self, name: str) -> Any | None:
+        """可选能力首次使用时构造。失败只影响本配置快照中的该服务，直接 get_engine 仍会抛错。"""
+        if name in self._unavailable:
+            return None
+        try:
+            return self.get_engine(name)
+        except Exception as exc:  # noqa: BLE001 - 第三方引擎导入或构造失败，不能记录包含凭据的异常文本。
+            if name not in ENGINE_SPECS:
+                raise
+            self._unavailable.add(name)
+            logger.warning("%s 初始化失败，已跳过该服务 (%s)", name, type(exc).__name__)
+            return None
 
     def __getattr__(self, name: str) -> Any:
         """兼容原有的 chain.bing、chain.you_contents 等访问方式。"""
@@ -118,40 +148,42 @@ class EngineChain:
         query = query.strip()
         if not query:
             return SearchResponse([], "")
+        request = SearchRequest(query, num_results, tavily_topic)
         loop = asyncio.get_running_loop()
         timeout = self._backend_cfg.timeout
         deadline = loop.time() + min(2 * timeout, 45)
         for name, circuit in self._circuits.items():
             now = loop.time()
-            if now >= deadline:
-                break
+            model_call = name == "deepseek"
+            if not model_call and now >= deadline:
+                continue
             generation = circuit.acquire()
             if generation is None:
                 continue
             failed = None
-            until = min(now + timeout, deadline)
+            until = now + self._deepseek_timeout if model_call else min(now + timeout, deadline)
             budget = asyncio.timeout_at(until)
             try:
-                engine = self.get_engine(name)
-                if ENGINE_SPECS[name].requires_key and not engine.has_api_keys():
+                spec = ENGINE_SPECS[name]
+                engine = self.get_optional_engine(name)
+                if engine is None or (spec.requires_key and not engine.has_api_keys()):
                     continue
                 async with budget:
-                    if name == "tavily":
-                        results = await engine.search(query, num_results, topic=tavily_topic)
-                    else:
-                        results = await engine.search(query, num_results)
+                    results = await request.execute(engine, supports_topic=spec.supports_topic)
                 failed = False
                 if results:
                     logger.info("%s 搜索成功，返回 %d 条", name, len(results))
                     return SearchResponse(results, name)
             except Exception as exc:  # noqa: BLE001
-                if budget.expired() and until == deadline:
+                if not model_call and budget.expired() and until == deadline:
                     # 已被上游引擎用掉一部分时间，不能把整条链的超时算作当前服务故障。
                     logger.warning("搜索链已达到总时限")
-                    break
+                    continue
                 failed = True
                 # 第三方引擎可能在构造或请求期间失败，异常文本可能包含代理或凭据。
                 logger.warning("%s 搜索失败: %s", name, type(exc).__name__)
             finally:
+                if model_call:
+                    deadline += loop.time() - now
                 circuit.finish(generation, failed=failed)
         return SearchResponse([], "")
