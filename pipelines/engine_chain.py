@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 _BACKOFF_SECONDS = (60, 120, 300)
+_HEDGE_DELAY = 2.0
 
 
 def search_time_budget(engines: EnginesSection, backend: SearchBackendSection, llm_timeout_seconds: int = 45) -> int:
@@ -102,7 +103,8 @@ class EngineChain:
             self._common["_transport"] = transport
         if workers is not None:
             self._common["_workers"] = workers
-        self._circuits = {name: _Circuit() for name in backend.engine_ids if getattr(engines, f"{name}_enabled")}
+        self._active_engines = tuple(name for name in backend.engine_ids if getattr(engines, f"{name}_enabled"))
+        self._circuits = {name: _Circuit() for name in self._active_engines}
         self._instances: dict[str, Any] = {}
         self._unavailable: set[str] = set()
 
@@ -138,6 +140,58 @@ class EngineChain:
             return self.get_engine(name)
         raise AttributeError(name)
 
+    async def _attempt(self, name: str, request: SearchRequest, deadline: float | None) -> SearchResponse | None:
+        now = asyncio.get_running_loop().time()
+        if deadline is not None and now >= deadline:
+            return None
+        circuit = self._circuits[name]
+        generation = circuit.acquire()
+        if generation is None:
+            return None
+        until = now + self._deepseek_timeout if deadline is None else min(now + self._backend_cfg.timeout, deadline)
+        budget = asyncio.timeout_at(until)
+        failed = None
+        try:
+            spec = ENGINE_SPECS[name]
+            engine = self.get_optional_engine(name)
+            if engine is None or (spec.requires_key and not engine.has_api_keys()):
+                return None
+            async with budget:
+                results = await request.execute(engine, supports_topic=spec.supports_topic)
+            failed = False
+            if results:
+                logger.info("%s 搜索成功，返回 %d 条", name, len(results))
+                return SearchResponse(results, name)
+        except Exception as exc:  # noqa: BLE001 - 第三方引擎异常文本可能包含代理或凭据。
+            if budget.expired() and until == deadline:
+                # 已被上游引擎用掉一部分时间，不能把整条链的超时算作当前服务故障。
+                logger.warning("搜索链已达到总时限")
+            else:
+                failed = True
+                logger.warning("%s 搜索失败 (%s)", name, type(exc).__name__)
+        finally:
+            circuit.finish(generation, failed=failed)
+        return None
+
+    async def _try_pair(
+        self, primary: str, secondary: str, request: SearchRequest, deadline: float
+    ) -> tuple[SearchResponse | None, int]:
+        """只在主引擎仍挂起时启动相邻的免费备选，返回实际尝试的引擎数。"""
+        async with asyncio.TaskGroup() as tasks:
+            first = tasks.create_task(self._attempt(primary, request, deadline))
+            await asyncio.wait((first,), timeout=_HEDGE_DELAY)
+            if first.done():
+                return first.result(), 1
+            second = tasks.create_task(self._attempt(secondary, request, deadline))
+            done, _ = await asyncio.wait((first, second), return_when=asyncio.FIRST_COMPLETED)
+            # 同一轮都完成时沿用用户顺序。空结果或失败不得取消仍在运行的引擎。
+            winner, other = (first, second) if first in done else (second, first)
+            result = winner.result()
+            if result is None:
+                return await other, 2
+            other.cancel()
+            return result, 2
+
     async def search_with_fallback(
         self,
         query: str,
@@ -152,38 +206,26 @@ class EngineChain:
         loop = asyncio.get_running_loop()
         timeout = self._backend_cfg.timeout
         deadline = loop.time() + min(2 * timeout, 45)
-        for name, circuit in self._circuits.items():
-            now = loop.time()
-            model_call = name == "deepseek"
-            if not model_call and now >= deadline:
-                continue
-            generation = circuit.acquire()
-            if generation is None:
-                continue
-            failed = None
-            until = now + self._deepseek_timeout if model_call else min(now + timeout, deadline)
-            budget = asyncio.timeout_at(until)
-            try:
-                spec = ENGINE_SPECS[name]
-                engine = self.get_optional_engine(name)
-                if engine is None or (spec.requires_key and not engine.has_api_keys()):
-                    continue
-                async with budget:
-                    results = await request.execute(engine, supports_topic=spec.supports_topic)
-                failed = False
-                if results:
-                    logger.info("%s 搜索成功，返回 %d 条", name, len(results))
-                    return SearchResponse(results, name)
-            except Exception as exc:  # noqa: BLE001
-                if not model_call and budget.expired() and until == deadline:
-                    # 已被上游引擎用掉一部分时间，不能把整条链的超时算作当前服务故障。
-                    logger.warning("搜索链已达到总时限")
-                    continue
-                failed = True
-                # 第三方引擎可能在构造或请求期间失败，异常文本可能包含代理或凭据。
-                logger.warning("%s 搜索失败: %s", name, type(exc).__name__)
-            finally:
-                if model_call:
-                    deadline += loop.time() - now
-                circuit.finish(generation, failed=failed)
+        order = self._active_engines
+        index = 0
+        while index < len(order):
+            name = order[index]
+            consumed = 1
+            if name == "deepseek":
+                started = loop.time()
+                result = await self._attempt(name, request, None)
+                deadline += loop.time() - started
+            elif (
+                self._backend_cfg.parallel_fallback
+                and index + 1 < len(order)
+                and ENGINE_SPECS[name].allow_parallel
+                and ENGINE_SPECS[order[index + 1]].allow_parallel
+                and loop.time() + _HEDGE_DELAY < deadline
+            ):
+                result, consumed = await self._try_pair(name, order[index + 1], request, deadline)
+            else:
+                result = await self._attempt(name, request, deadline)
+            if result is not None:
+                return result
+            index += consumed
         return SearchResponse([], "")

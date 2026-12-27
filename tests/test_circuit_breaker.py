@@ -13,6 +13,7 @@ from plugins.google_search_plugin.search_engines.registry import EngineSpec
 from provider_http import response_context, session_context
 
 _CLOCK = "plugins.google_search_plugin.pipelines.engine_chain.monotonic"
+_DELAY = "plugins.google_search_plugin.pipelines.engine_chain._HEDGE_DELAY"
 _HITS = [SearchResult("result", "https://example.com", "body")]
 
 
@@ -24,6 +25,87 @@ def _make_chain() -> EngineChain:
 
 
 class CircuitBreakerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_opt_in_hedge_waits_two_seconds_and_joins_slow_primary(self) -> None:
+        backend = SearchBackendSection(engine_order=["bing", "sogou"], parallel_fallback=True)
+        chain = EngineChain(EnginesSection(), backend)
+        cancelled = asyncio.Event()
+
+        async def blocked(*_args):
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+
+        chain.bing.search = AsyncMock(side_effect=blocked)
+        chain.sogou.search = AsyncMock(return_value=_HITS)
+        started = asyncio.get_running_loop().time()
+        result = await asyncio.wait_for(chain.search_with_fallback("test", 1), 5)
+        self.assertGreaterEqual(asyncio.get_running_loop().time() - started, 1.99)
+        self.assertEqual(result.engine, "sogou")
+        self.assertTrue(cancelled.is_set())
+        self.assertEqual(chain._circuits["bing"].failures, 0)
+        chain.bing.search.assert_awaited_once()
+        chain.sogou.search.assert_awaited_once()
+
+    async def test_paid_and_anonymous_api_engines_and_default_settings_remain_sequential(self) -> None:
+        settings = EnginesSection(exa_enabled=True, exa_api_keys=["key"], keenable_enabled=True)
+        for first, next_name, enabled in (
+            ("bing", "sogou", False),
+            ("bing", "exa", True),
+            ("exa", "bing", True),
+            ("bing", "anysearch", True),
+            ("keenable", "bing", True),
+        ):
+            with self.subTest(first=first, second=next_name), patch(_DELAY, 0.001):
+                backend = SearchBackendSection(engine_order=[first, next_name], parallel_fallback=enabled)
+                chain = EngineChain(settings, backend)
+
+                async def primary(*_args):
+                    await asyncio.sleep(0.02)
+                    return _HITS
+
+                chain.get_engine(first).search = primary
+                backup = chain.get_engine(next_name)
+                backup.search = AsyncMock(return_value=_HITS)
+                self.assertEqual((await chain.search_with_fallback("test", 1)).engine, first)
+                backup.search.assert_not_awaited()
+
+    async def test_empty_hedge_preserves_primary_and_cancellation_joins_both_requests(self) -> None:
+        backend = SearchBackendSection(engine_order=["bing", "sogou"], parallel_fallback=True)
+        chain = EngineChain(EnginesSection(), backend)
+        started, release = asyncio.Event(), asyncio.Event()
+        finished = []
+
+        async def primary(*_args):
+            try:
+                await release.wait()
+                return _HITS
+            finally:
+                finished.append("primary")
+
+        async def secondary(*_args):
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                finished.append("secondary")
+
+        chain.bing.search = primary
+        chain.sogou.search = secondary
+        with patch(_DELAY, 0.01):
+            task = asyncio.create_task(chain.search_with_fallback("first", 1))
+            await asyncio.wait_for(started.wait(), 2)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            self.assertCountEqual(finished, ["primary", "secondary"])
+            chain.sogou.search = AsyncMock(return_value=[])
+            task = asyncio.create_task(chain.search_with_fallback("second", 1))
+            await asyncio.sleep(0.05)
+            release.set()
+            self.assertEqual((await task).engine, "bing")
+            chain.sogou.search.assert_awaited_once()
+
     async def test_deepseek_model_deadline_does_not_consume_the_other_engines_budget(self) -> None:
         settings = EnginesSection(deepseek_enabled=True, deepseek_api_keys=["key"])
         backend = SearchBackendSection(engine_order=["deepseek", "bing"], timeout=1)
