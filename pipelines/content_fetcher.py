@@ -7,14 +7,15 @@ import hashlib
 import logging
 import random
 import sys
+from collections.abc import Callable
 from typing import TYPE_CHECKING
-from urllib.parse import urlsplit
 
 from ..core.cache import AsyncTTLCache
 from ..core.html import extract_article
 from ..core.urls import is_http_url
 from ..core.workers import WorkerPool, run_worker
 from .public_fetch import HTML_TYPES, MAX_HTML_BYTES, PublicFetchPool, fetch_public_resource, is_public_destination
+from .zhihu_extractor import _parse_zhihu_target
 
 if TYPE_CHECKING:
     from ..config import EnginesSection, SearchBackendSection
@@ -25,6 +26,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 _SOFT_TIMEOUT = 3.5
 _MAX_PAGES = 5
+_MIN_PAGES = 2
+_ENOUGH_PAGES = 4
 
 
 class ContentFetcher:
@@ -35,7 +38,8 @@ class ContentFetcher:
         *,
         backend_cfg: SearchBackendSection,
         engines_cfg: EnginesSection,
-        you_contents: YouContentsClient | None,
+        you_contents: YouContentsClient | None = None,
+        you_contents_factory: Callable[[], YouContentsClient | None] | None = None,
         zhihu_extractor: ZhihuExtractor,
         workers: WorkerPool | None = None,
         fetch_pool: PublicFetchPool | None = None,
@@ -43,12 +47,13 @@ class ContentFetcher:
         self._backend = backend_cfg
         self._engines = engines_cfg
         self._you_contents = you_contents
+        self._you_contents_factory = you_contents_factory
         self._zhihu = zhihu_extractor
         self._workers = workers
         self._fetch_pool = fetch_pool
         self._max_length = backend_cfg.max_content_length or 50_000
-        self._cache = AsyncTTLCache[tuple[bool, bytes], str | None](
-            maxsize=128, ttl=120, max_inflight=6, max_weight=2 * 1024 * 1024, weigh=sys.getsizeof
+        self._cache = AsyncTTLCache[tuple[str, bytes], str | None](
+            maxsize=256, ttl=600, max_inflight=6, max_weight=2 * 1024 * 1024, weigh=sys.getsizeof
         )
 
     async def aclose(self) -> None:
@@ -70,13 +75,20 @@ class ContentFetcher:
         return await self._fetch(url, authenticated=False)
 
     async def _fetch(self, url: str, *, authenticated: bool) -> str | None:
-        identity = urlsplit(url).path.rstrip("/") if authenticated else url.partition("#")[0]
-        key = authenticated, hashlib.sha256(identity.encode()).digest()
         try:
             async with asyncio.timeout(self._backend.content_timeout):
-                return await self._cache.get_or_create(
-                    key, lambda: self._zhihu.fetch(url) if authenticated else self._read_public(url)
-                )
+                if authenticated and (target := _parse_zhihu_target(url)):
+                    key = target.kind, hashlib.sha256((target.answer_id or target.entity_id).encode("ascii")).digest()
+                    try:
+                        text = await self._cache.get_or_create(key, lambda: self._zhihu.fetch(url))
+                    except (ImportError, OSError, RuntimeError, ValueError) as exc:
+                        logger.warning("知乎专用抓取失败，异常类型 %s", type(exc).__name__)
+                    else:
+                        if text:
+                            return text
+                # 先释放专用抓取的在途名额，再从无凭证会话读取，不能嵌套占满六个名额。
+                key = "public", hashlib.sha256(url.partition("#")[0].encode()).digest()
+                return await self._cache.get_or_create(key, lambda: self._read_public(url))
         except (OSError, ValueError) as exc:
             logger.info("网页抓取失败，异常类型 %s", type(exc).__name__)
             return None
@@ -103,15 +115,16 @@ class ContentFetcher:
         )
 
     async def _fetch_you(self, urls: list[str], engine: str) -> dict[str, str]:
-        client = self._you_contents
-        if not (
-            client
-            and self._engines.you_contents_enabled
-            and client.has_api_keys()
-            and (self._engines.you_contents_force or engine in {"you", "you_news"})
+        if not self._engines.you_contents_enabled or not (
+            self._engines.you_contents_force or engine in {"you", "you_news"}
         ):
             return {}
         try:
+            client = self._you_contents
+            if client is None and self._you_contents_factory is not None:
+                client = self._you_contents_factory()
+            if client is None or not client.has_api_keys():
+                return {}
             async with asyncio.timeout(self._backend.content_timeout / 2):
                 allowed = await asyncio.gather(*(is_public_destination(url) for url in urls))
                 public = [url for url, ok in zip(urls, allowed, strict=True) if ok]
@@ -123,26 +136,35 @@ class ContentFetcher:
                     for url in public
                     if isinstance(text := contents.get(url), str) and text.strip()
                 }
-        except (OSError, ValueError, RuntimeError) as exc:
+        except (ImportError, OSError, ValueError, RuntimeError) as exc:
             logger.info("You 正文服务暂不可用，异常类型 %s", type(exc).__name__)
             return {}
 
     async def fetch_batch(self, results: list[SearchResult], *, last_success_engine: str) -> list[SearchResult]:
-        """保留原排名和内联正文。已有三条正文时，不为少数慢站点耗尽整个超时。"""
-        urls = list(dict.fromkeys(row.url for row in results if not row.content.strip() and is_http_url(row.url)))[
-            :_MAX_PAGES
-        ]
+        """保留原排名和内联正文。补齐四篇立即返回，有两篇时最多等待 3.5 秒。"""
+        existing = {row.url: row.content for row in results if row.content.strip()}
+        missing: dict[str, None] = {}
+        for row in results:
+            if row.content.strip():
+                continue
+            if row.url in existing:
+                row.content = existing[row.url]
+            elif len(missing) < _MAX_PAGES and is_http_url(row.url):
+                missing[row.url] = None
+        urls = list(missing)
         if not urls:
             return results
         loop = asyncio.get_running_loop()
         started = loop.time()
         deadline = started + self._backend.content_timeout
         contents = await self._fetch_you(urls, last_success_engine)
-        jobs = {asyncio.create_task(self.fetch_single(url)): url for url in urls if url not in contents}
+        jobs = {}
+        if len(contents) < _ENOUGH_PAGES:
+            jobs = {asyncio.create_task(self.fetch_single(url)): url for url in urls if url not in contents}
         pending = set(jobs)
         try:
-            while pending:
-                cutoff = min(deadline, started + _SOFT_TIMEOUT) if len(contents) >= 3 else deadline
+            while pending and len(contents) < _ENOUGH_PAGES:
+                cutoff = min(deadline, started + _SOFT_TIMEOUT) if len(contents) >= _MIN_PAGES else deadline
                 done, pending = await asyncio.wait(
                     pending, timeout=max(0, cutoff - loop.time()), return_when=asyncio.FIRST_COMPLETED
                 )

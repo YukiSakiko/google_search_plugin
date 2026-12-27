@@ -83,6 +83,37 @@ class ContentTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(public.await_count, 2)
             authenticated.assert_awaited_once_with(url)
 
+    async def test_failed_site_fetch_retries_publicly_without_auth_or_cache_pollution(self):
+        urls = [f"https://www.zhihu.com/question/{i}" for i in range(6)]
+        with (
+            patch.object(self.zhihu, "fetch", AsyncMock(side_effect=[None, OSError("failed")] * 3)) as site,
+            patch.object(content, "fetch_public_resource", AsyncMock(return_value=page("公开正文"))) as public,
+        ):
+            tasks = (self.fetcher.fetch_single(url) for url in urls * 2)
+            self.assertEqual(await asyncio.wait_for(asyncio.gather(*tasks), 1), ["公开正文"] * 12)
+            self.assertEqual(site.await_count, 6)
+            self.assertEqual(public.await_count, 6)
+            for call in public.await_args_list:
+                self.assertNotIn("Cookie", call.kwargs)
+                self.assertNotIn("fixture", str(call))
+            site.side_effect = None
+            site.return_value = "专用正文"
+            self.assertEqual(await self.fetcher.fetch_single(urls[0]), "专用正文")
+            self.assertEqual(await self.fetcher.fetch_public_excerpt(urls[0]), "公开正文")
+            self.assertEqual(public.await_count, 6)
+
+    async def test_authenticated_cache_keys_use_entity_type_and_id(self):
+        urls = (
+            "https://www.zhihu.com/question/42/answer/7",
+            "https://m.zhihu.com/question/42/answer/7/?source=share",
+            "https://www.zhihu.com/question/7",
+            "https://zhuanlan.zhihu.com/p/7",
+        )
+        with patch.object(self.zhihu, "fetch", AsyncMock(side_effect=["回答", "问题", "文章"])) as site:
+            results = [await self.fetcher.fetch_single(url) for url in urls]
+        self.assertEqual(results, ["回答", "回答", "问题", "文章"])
+        self.assertEqual(site.await_count, 3)
+
     async def test_cache_limits_parallelism_and_folds_matching_requests(self):
         active = peak = calls = 0
 
@@ -135,6 +166,52 @@ class ContentTests(unittest.IsolatedAsyncioTestCase):
         client.fetch_contents.assert_awaited_once_with([rows[0].url])
         self.assertEqual(len(rows[0].content), 50_000)
         self.assertEqual(rows[1].content, "")
+
+    async def test_lazy_you_client_skips_inline_duplicates_and_isolates_startup_failure(self):
+        factory = MagicMock(side_effect=ImportError("unavailable"))
+        fetcher = content.ContentFetcher(
+            backend_cfg=self.backend,
+            engines_cfg=self.engines,
+            you_contents_factory=factory,
+            zhihu_extractor=self.zhihu,
+            workers=self.pool,
+        )
+        self.addAsyncCleanup(fetcher.aclose)
+        with patch.object(fetcher, "fetch_single", AsyncMock(return_value="公开信息")) as public:
+            rows = [row("first"), row("first", "livecrawl")]
+            await fetcher.fetch_batch(rows, last_success_engine="you")
+            self.assertEqual([r.content for r in rows], ["livecrawl", "livecrawl"])
+            public.assert_not_awaited()
+            await fetcher.fetch_batch([row("no-config")], last_success_engine="you")
+            self.engines.you_contents_enabled = True
+            await fetcher.fetch_batch([row("other")], last_success_engine="google")
+            factory.assert_not_called()
+            results = await fetcher.fetch_batch([row("article")], last_success_engine="you")
+            factory.assert_called_once_with()
+            self.assertEqual(results[0].content, "公开信息")
+
+    async def test_batch_stops_at_four_or_after_two_at_soft_deadline(self):
+        for count in (2, 4):
+            rows = [row(str(i)) for i in range(5)]
+            ready = {r.url for r in rows[:count]}
+            cancelled = set()
+
+            async def fetch(url, ready=ready, cancelled=cancelled):
+                if url in ready:
+                    return "正文"
+                try:
+                    await asyncio.Future()
+                finally:
+                    cancelled.add(url)
+
+            with (
+                self.subTest(count=count),
+                patch.object(self.fetcher, "fetch_single", side_effect=fetch),
+                patch.object(content, "_SOFT_TIMEOUT", 0.02 if count == 2 else 2),
+            ):
+                await asyncio.wait_for(self.fetcher.fetch_batch(rows, last_success_engine="google"), timeout=1)
+                self.assertEqual({r.url for r in rows if r.content}, ready)
+                self.assertEqual(cancelled, {r.url for r in rows[count:]})
 
     async def test_batch_cancels_and_joins_tail_after_usable_pages(self):
         rows = [row(str(i)) for i in range(4)]
