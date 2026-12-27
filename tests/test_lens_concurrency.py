@@ -1,9 +1,9 @@
-import asyncio
-import tempfile
-import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from urllib.parse import parse_qs, urlsplit
+import asyncio
+import tempfile
+import unittest
 
 from plugins.google_search_plugin.search_engines.reverse_image.browser_runtime import missing_browser
 from plugins.google_search_plugin.search_engines.reverse_image.google_lens import (

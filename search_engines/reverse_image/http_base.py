@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
 import asyncio
 import logging
 import time
-from abc import ABC, abstractmethod
-from dataclasses import dataclass
 
-import aiohttp
 from lxml import etree
+import aiohttp
 
 from ...core.http import HttpTransport, ResponseTooLarge, read_limited
 from ...core.image_media import detect_image_mime_and_ext

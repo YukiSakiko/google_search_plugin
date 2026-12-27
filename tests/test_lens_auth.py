@@ -1,10 +1,10 @@
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 import asyncio
 import tempfile
 import time
 import unittest
-from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
 
 from plugins.google_search_plugin.pipelines.reverse_image_pipeline import _resolve_profile_dir
 from plugins.google_search_plugin.search_engines.reverse_image import browser_runtime, google_lens

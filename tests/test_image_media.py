@@ -7,7 +7,6 @@ import unittest
 import zlib
 
 from PIL import Image
-
 from plugins.google_search_plugin.core import image_media as media
 
 
@@ -61,9 +60,8 @@ class ImageMediaTests(unittest.TestCase):
             self.assertEqual(str(caught.exception), "无法读取图片文件")
 
     def test_pixel_limit_applies_before_thumbnail(self):
-        with patch.object(media, "_MAX_PIXELS", 100):
-            with self.assertRaisesRegex(ValueError, "像素过多"):
-                media.prepare_upload(render_image("JPEG"))
+        with patch.object(media, "_MAX_PIXELS", 100), self.assertRaisesRegex(ValueError, "像素过多"):
+            media.prepare_upload(render_image("JPEG"))
 
     def test_thumbnail_is_bounded_and_transparent_pixels_turn_white(self):
         data = render_image(size=(4000, 3000), mode="RGBA")

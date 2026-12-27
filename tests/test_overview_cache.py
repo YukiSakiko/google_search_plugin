@@ -1,7 +1,7 @@
-import base64
-import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
+import base64
+import unittest
 
 from plugins.google_search_plugin.config import ReverseImageSection, SearchBackendSection
 from plugins.google_search_plugin.pipelines import reverse_image_pipeline as reverse

@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 import base64
 import json
 import unittest
 import warnings
-from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
 
 from plugins.google_search_plugin.config import (
     GoogleSearchPluginConfig,

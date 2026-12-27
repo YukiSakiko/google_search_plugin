@@ -1,9 +1,9 @@
-import asyncio
-import base64
-import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from urllib.parse import parse_qs, urlsplit
+import asyncio
+import base64
+import unittest
 
 from plugins.google_search_plugin.config import GoogleSearchPluginConfig
 from plugins.google_search_plugin.pipelines import image_search_pipeline as media

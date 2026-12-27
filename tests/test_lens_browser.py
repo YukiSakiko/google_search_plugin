@@ -1,8 +1,8 @@
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 import asyncio
 import tempfile
 import unittest
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
 
 from plugins.google_search_plugin.search_engines.reverse_image import browser_runtime as runtime
 from plugins.google_search_plugin.search_engines.reverse_image.google_lens import GoogleLensReverseEngine

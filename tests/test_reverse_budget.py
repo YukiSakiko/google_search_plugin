@@ -1,6 +1,6 @@
+from unittest.mock import AsyncMock, patch
 import asyncio
 import unittest
-from unittest.mock import AsyncMock, patch
 
 from plugins.google_search_plugin.config import ReverseImageSection, SearchBackendSection
 from plugins.google_search_plugin.pipelines import reverse_image_pipeline as reverse
@@ -107,14 +107,14 @@ class ReverseBudgetTests(unittest.IsolatedAsyncioTestCase):
             self.addAsyncCleanup(pipe.aclose)
             entered, cancelled = asyncio.Event(), asyncio.Event()
 
-            async def lens(**kwargs):
+            async def lens(enabled=enabled, entered=entered, **kwargs):
                 if enabled:
                     await entered.wait()
                 else:
                     await asyncio.sleep(0.05)
                 return ReverseImageOutput(engine="google_lens", ai_overview="完整回答")
 
-            async def slow_yandex(**kwargs):
+            async def slow_yandex(entered=entered, cancelled=cancelled, **kwargs):
                 entered.set()
                 try:
                     await asyncio.Future()

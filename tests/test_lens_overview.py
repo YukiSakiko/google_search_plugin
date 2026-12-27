@@ -7,7 +7,10 @@ import asyncio
 import time
 import unittest
 
-from plugins.google_search_plugin.search_engines.reverse_image.google_lens import GoogleLensReverseEngine, _ResultRequests
+from plugins.google_search_plugin.search_engines.reverse_image.google_lens import (
+    GoogleLensReverseEngine,
+    _ResultRequests,
+)
 
 
 def _snapshot(*urls: str, overview: str = "") -> SimpleNamespace:

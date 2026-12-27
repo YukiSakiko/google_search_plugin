@@ -1,11 +1,11 @@
 """Offline checks for public media downloads and reverse search input handling."""
 
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 import asyncio
 import base64
 import socket
 import unittest
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
 
 from plugins.google_search_plugin.config import GoogleSearchPluginConfig, ReverseImageSection, SearchBackendSection
 from plugins.google_search_plugin.pipelines import public_fetch

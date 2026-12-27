@@ -1,16 +1,16 @@
 from __future__ import annotations
 
 from importlib.util import find_spec
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 import asyncio
 import tempfile
 import time
 import unittest
-from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
 
-from plugins.google_search_plugin.search_engines.reverse_image.google_lens import GoogleLensReverseEngine
 from plugins.google_search_plugin.search_engines.reverse_image.browser_runtime import browser_proxy
+from plugins.google_search_plugin.search_engines.reverse_image.google_lens import GoogleLensReverseEngine
 
 _PNG = b"\x89PNG\r\n\x1a\n" + bytes(32)
 

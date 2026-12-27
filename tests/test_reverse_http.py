@@ -1,8 +1,8 @@
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 import asyncio
 import json
 import unittest
-from types import SimpleNamespace
-from unittest.mock import MagicMock
 
 from plugins.google_search_plugin.search_engines.reverse_image import YandexVisualEngine
 from provider_http import response_context

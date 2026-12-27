@@ -1,8 +1,8 @@
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 import asyncio
 import base64
 import unittest
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
 
 from plugins.google_search_plugin.config import ReverseImageSection, SearchBackendSection
 from plugins.google_search_plugin.core import cache
