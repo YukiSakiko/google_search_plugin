@@ -219,6 +219,28 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.ctx.component.enable_component.assert_awaited_once_with("image_search", "tool")
         self.ctx.component.disable_component.assert_not_awaited()
 
+    async def test_fetch_options_only_retire_reverse_if_it_reads_source_pages(self):
+        self.raw["engines"].update(you_contents_enabled=True, you_api_keys=["fixture"])
+        self.raw["reverse_image"]["fetch_content"] = False
+        await self.update()
+        previous = self.plugin._runtime.reverse
+        previous.aclose = AsyncMock(wraps=previous.aclose)
+        self.raw["search_backend"].update(zhihu_cookies="fixture", prefer_tavily_answer=True)
+        self.raw["models"]["llm_timeout_seconds"] = 71
+        await self.update()
+        await self.plugin._retired.join()
+        self.assertIs(self.plugin._runtime.reverse, previous)
+        previous.aclose.assert_not_awaited()
+        self.raw["reverse_image"]["fetch_content"] = True
+        await self.update()
+        await self.plugin._retired.join()
+        previous.aclose.assert_awaited_once()
+        active = self.plugin._runtime.reverse
+        self.raw["search_backend"]["zhihu_cookies"] = "updated"
+        await self.update()
+        await self.plugin._retired.join()
+        self.assertIsNot(self.plugin._runtime.reverse, active)
+
     async def test_runner_scope_names_apply_new_order_and_invalidate_only_affected_caches(self):
         self.assertEqual(set(self.plugin.get_config_reload_subscriptions()), {"bot", "model"})
         runtime = self.plugin._runtime

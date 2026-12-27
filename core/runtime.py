@@ -110,8 +110,12 @@ class PluginRuntime:
         same_reverse = (
             old.reverse_image == cfg.reverse_image
             and old.engines.google_language == cfg.engines.google_language
+            and self.fetch_pool is previous.fetch_pool
+            and old_backend.user_agents == backend.user_agents
             and old_backend.timeout == backend.timeout
-            and same_fetch
+            and old_backend.content_timeout == backend.content_timeout
+            and old_backend.max_content_length == backend.max_content_length
+            and (not cfg.reverse_image.fetch_content or same_fetch)
         )
         reuse = {
             "translator": same_proxy and old.translation == cfg.translation,
