@@ -87,7 +87,7 @@ def _bing_label_only(output: ReverseImageOutput) -> bool:
 
 def _stage_limits(search_timeout: int, overview_wait_seconds: int = 6) -> tuple[int, int, int]:
     timeout = max(1, search_timeout or 20)
-    return min(30, timeout + overview_wait_seconds), min(15, timeout), min(24, timeout)
+    return min(30, timeout + overview_wait_seconds), min(15, timeout), min(10, timeout)
 
 
 def reverse_rpc_budget(cfg: ReverseImageSection, backend: SearchBackendSection) -> int:
@@ -232,7 +232,9 @@ class ReverseImagePipeline:
             enabled=bool(reverse_cfg.bing_enabled),
             proxy=proxy,
             timeout=bing_timeout,
-            browser_channel=reverse_cfg.google_lens_browser_channel,
+            language=hl,
+            user_agent=backend_cfg.user_agents[0] if backend_cfg.user_agents else "",
+            workers=workers,
         )
 
         self._image_cache = AsyncTTLCache[str, _CacheEntry](
@@ -314,9 +316,9 @@ class ReverseImagePipeline:
         if self._cfg.fetch_content:
             deadline -= min(self._backend.content_timeout, 4)
         for index, (engine, cap) in enumerate(stages):
-            reserve = sum(min(14 if later is self.bing else 5, later_cap) for later, later_cap in stages[index + 1:])
+            reserve = sum(min(5, later_cap) for _, later_cap in stages[index + 1:])
             available = max(0, int(deadline - time.monotonic()) - reserve)
-            source = public_url if engine is self.yandex else ""
+            source = "" if engine is self.google_lens else public_url
             output = await _run_stage(
                 engine.engine, min(cap, available),
                 engine.search(image_bytes=None if source else image_bytes, image_url=source, max_results=max_results),

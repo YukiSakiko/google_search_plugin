@@ -17,7 +17,8 @@ class ReverseBudgetTests(unittest.IsolatedAsyncioTestCase):
         cfg.google_lens_enabled = False
         self.assertLess(reverse.reverse_rpc_budget(cfg, backend), total)
         cfg.yandex_enabled = False
-        self.assertLess(reverse.reverse_rpc_budget(cfg, backend), 45)
+        self.assertLess(reverse.reverse_rpc_budget(cfg, backend), 30)
+        self.assertEqual(reverse._stage_limits(40)[2], 10)
 
     async def test_public_link_avoids_upload_but_signed_link_is_kept_private(self):
         pipe = reverse.ReverseImagePipeline(
@@ -29,7 +30,7 @@ class ReverseBudgetTests(unittest.IsolatedAsyncioTestCase):
         plain = "https://example.org/sample.jpg"
         await pipe.search_raw(image_bytes=b"data", image_url=plain)
         pipe.yandex.search.assert_awaited_once_with(image_bytes=None, image_url=plain, max_results=8)
-        pipe.bing.search.assert_awaited_once_with(image_bytes=b"data", image_url="", max_results=8)
+        pipe.bing.search.assert_awaited_once_with(image_bytes=None, image_url=plain, max_results=8)
         await pipe.search_raw(image_bytes=b"data", image_url=plain + "?signature=secret")
         for engine in (pipe.yandex, pipe.bing):
             engine.search.assert_awaited_with(image_bytes=b"data", image_url="", max_results=8)

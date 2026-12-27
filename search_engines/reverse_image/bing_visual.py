@@ -1,239 +1,233 @@
-"""通过隔离浏览器上传图片，只解析本次 Bing 识图面板的来源卡片。"""
+"""Bing Visual Search 纯 HTTP 反向以图搜图，支持公网图片 URL 和本地图片。"""
 
 from __future__ import annotations
 
-import asyncio
-import logging
+from typing import TYPE_CHECKING
+from urllib.parse import parse_qs, urlencode, urlsplit
+import base64
 import re
-import time
-from typing import Any
-from urllib.parse import parse_qs, urlsplit
 
-from ...core.image_media import detect_image_mime_and_ext
-from ...core.urls import decode_bing_redirect, is_http_url
+from lxml import etree
+
+from ...core.html import parse_html
+from ...core.http import ResponseTooLarge
+from ...core.urls import decode_bing_redirect, normalize_url
+from ...core.workers import run_worker
+from ..html_base import css_class
 from .base import (
     ReverseImageMatch,
     ReverseImageOutput,
     deduplicate_matches,
     is_bing_internal_url,
+    json_attributes,
     normalize_match_url,
 )
-from .browser_runtime import BrowserSession, acquire, candidate_channels, launch_session
-from .http_base import ChallengeError, ProviderError
+from .http_base import ChallengeError, HttpReverseImageEngine, ProviderError, check_status
 
-logger = logging.getLogger(__name__)
-_ENTRY = "https://explore.microsoft.com/en-us/bing/visual-search/"
-_CARDS = "#mmwebvsi .iacfmit, .acfMmWebVsi .iacfmit"
-_CHALLENGE = re.compile(r"one last step|verify (?:you are|you're) human|请验证您是人类|验证码", re.I)
-_READ_CARDS = """(elements, limit) => elements.slice(0, limit * 3).map(card => {
-    const heading = card.querySelector('.iacf_tt a, .iacf_tt');
-    const source = card.querySelector('a.iacf_dm[href], .iacf_dm a[href]');
-    return {
-        title: (heading?.title || heading?.innerText || '').slice(0, 256),
-        href: source?.href || '',
-    };
-})"""
+if TYPE_CHECKING:
+    from curl_cffi.requests import AsyncSession, Cookies
+
+_BING_SBI_URL = "https://www.bing.com/images/search"
+_MAX_PAGE_BYTES = 4 * 1024 * 1024
+_CHALLENGE = re.compile(r"one last step|verify (?:you are|you're) human|请验证您是人类|验证码", re.IGNORECASE)
+_PANELS = etree.XPath(f"//*[@id='mmwebvsi' or {css_class('acfMmWebVsi')}]")
+_CARDS = etree.XPath(f".//*[{css_class('iacfmit')}]")
+_TITLE = etree.XPath(f"(.//*[{css_class('iacf_tt')}])[1]")
+_SOURCE = etree.XPath(f"(.//a[{css_class('iacf_dm')}]/@href | .//*[{css_class('iacf_dm')}]//a/@href)[1]")
+_GENERIC_LABELS = {
+    "image",
+    "image search",
+    "visual search",
+    "bing visual search",
+    "search by image",
+    "图片搜索",
+    "以图搜图",
+}
 
 
-def _bing_page(url: str, path: str) -> bool:
-    if not is_http_url(url):
-        return False
-    parsed = urlsplit(url)
-    return parsed.scheme == "https" and parsed.netloc == "www.bing.com" and parsed.path == path
+def _curl_imports():
+    from curl_cffi import CurlOpt, requests
+
+    return CurlOpt, requests
 
 
-def _image_id(url: str) -> str:
-    if not _bing_page(url, "/search"):
+def _result_url(current: str, redirect: str) -> str:
+    """仅跟随本次上传的图片标识。跳回 /images 的推荐流即使返回 200 也与原图无关。"""
+    url = normalize_url(redirect, current)
+    parts = urlsplit(url)
+    if parts.scheme != "https" or parts.netloc != "www.bing.com":
+        raise ProviderError("必应识图跳转地址无效")
+    fields = parse_qs(parts.query, keep_blank_values=True, max_num_fields=64)
+    key = {"/images/search": "insightsToken", "/search": "bcid"}.get(parts.path)
+    ids = fields.get(key, []) if key else []
+    if len(ids) != 1 or not ids[0].strip():
+        raise ProviderError("必应未返回本次图片的结果页")
+    previous = parse_qs(urlsplit(current).query, max_num_fields=64)
+    if ("bcid" in previous and key != "bcid") or (key in previous and ids != previous[key]):
+        raise ProviderError("必应识图页面已更换")
+    return url
+
+
+def _label(url: str) -> str:
+    query = parse_qs(urlsplit(url).query, max_num_fields=64).get("q", [""])[0]
+    label = " ".join(query.split())
+    if len(label) > 96 or "://" in label or label.lower().startswith("imgurl:") or label.lower() in _GENERIC_LABELS:
         return ""
-    try:
-        ids = parse_qs(urlsplit(url).query, max_num_fields=128).get("bcid", [])
-    except ValueError:
-        return ""
-    return ids[0] if len(ids) == 1 else ""
+    return label
 
 
-def _upload_form(url: str) -> bool:
-    if not _bing_page(url, "/images/search"):
-        return False
-    fields = parse_qs(urlsplit(url).query)
-    return fields.get("iss") == ["sbiupload"]
-
-
-def _upload_result(response: Any) -> bool:
-    """通用图片首页也返回 200。仅接受上传表单在同一次导航产生的识图结果。"""
-    if response.status != 200 or response.request.resource_type != "document" or not _image_id(response.url):
-        return False
-    request = response.request.redirected_from
-    for _ in range(4):
-        if request is None or not _bing_page(request.url, "/images/search"):
-            return False
-        if request.method == "POST":
-            return _upload_form(request.url)
-        request = request.redirected_from
-    return False
-
-
-def _matches(cards: list[dict[str, str]], limit: int) -> list[ReverseImageMatch]:
-    matches = []
-    for card in cards:
-        url = normalize_match_url(decode_bing_redirect(card.get("href", "")))
-        if url and not is_bing_internal_url(url):
-            matches.append(ReverseImageMatch(title=card.get("title", ""), url=url))
-    return deduplicate_matches(matches, limit)
-
-
-class BingVisualEngine:
+class BingVisualEngine(HttpReverseImageEngine):
     engine = "bing"
+    label = "必应"
+    referer = "https://www.bing.com/visualsearch"
+    _client: AsyncSession | None = None
 
-    def __init__(
-        self, *, enabled: bool = True, proxy: str | None = None, timeout: int = 20, browser_channel: str = "auto"
-    ) -> None:
-        self.enabled = enabled
-        self.proxy = proxy
-        self.timeout = max(1, timeout)
-        self._channels = candidate_channels(browser_channel)
-        self._lock = asyncio.Lock()
-        self._cleanups: set[asyncio.Task[None]] = set()
-        self._closed = False
-        self._cooldown_until = 0.0
-
-    async def _launch(self) -> BrowserSession:
-        from playwright.async_api import async_playwright
-
-        return await acquire(
-            launch_session(
-                async_playwright().start,
-                channels=self._channels,
-                profile_dir="",
-                language="en-US",
-                proxy=self.proxy,
-                headless=True,
-            ),
-            BrowserSession.close,
-            self._cleanups,
-        )
-
-    async def _read_matches(self, page: Any, image_id: str, max_results: int) -> ReverseImageOutput:
-        from playwright.async_api import Error
-
-        # 结果页可能再次导航才显示识图面板。不要抓取下方的通用网页、广告或推荐流。
-        deadline = time.monotonic() + 6
-        label = ""
-        while time.monotonic() < deadline:
-            try:
-                if _image_id(page.url) == image_id:
-                    preview = await page.evaluate("() => (document.body?.innerText || '').slice(0, 1600)")
-                    if _CHALLENGE.search(preview):
-                        raise ChallengeError("必应需要验证")
-                    rows = await page.locator(_CARDS).evaluate_all(_READ_CARDS, max_results)
-                    if _image_id(page.url) != image_id:
-                        raise ProviderError("必应识图页面已更换")
-                    matches = _matches(rows, max_results)
-                    query = parse_qs(urlsplit(page.url).query).get("q", [""])[0].strip()
-                    if query.lower() not in {
-                        "image",
-                        "image search",
-                        "visual search",
-                        "bing visual search",
-                        "search by image",
-                    }:
-                        if "://" not in query and len(query) <= 96 and not query.lower().startswith("imgurl:"):
-                            label = " ".join(query.split())
-                    if matches:
-                        return ReverseImageOutput(engine=self.engine, matches=matches, tags=[label] if label else [])
-            except Error:
-                if page.is_closed():
-                    raise
-            await asyncio.sleep(0.2)
-        if label and _image_id(page.url) == image_id:
-            return ReverseImageOutput(engine=self.engine, tags=[label])
-        raise ProviderError("本次识图没有返回对应图片的结果")
-
-    async def _browse(self, session: BrowserSession, data: bytes, max_results: int) -> ReverseImageOutput:
-        mime, ext = detect_image_mime_and_ext(data)
-        # 拦截该页面的所有网络请求会影响第二次导航，识图面板可能无法加载。
-        # 使用无登录信息的临时会话，仅向核验过的官方上传表单提交字节。
-        page = await session.context.new_page()
-        await page.goto(_ENTRY, wait_until="domcontentloaded")
-        if not page.url.startswith(_ENTRY):
-            raise ProviderError("必应识图入口发生变化")
-        # 服务器预渲染阶段已有文件框，但此时选择文件不会触发上传。
-        await page.wait_for_function(
-            """() => document.body.innerText.includes("Free Visual Search Tool") &&
-                document.querySelector('form[action^="https://www.bing.com/images/search?"] input[name=imageBin]')"""
-        )
-        if _CHALLENGE.search(await page.evaluate("() => document.body.innerText.slice(0, 1200)")):
-            raise ChallengeError("必应需要验证")
-        async with page.expect_file_chooser(timeout=3500) as pending:
-            await page.get_by_text("Browse", exact=True).first.click(timeout=3000)
-        chooser = await pending.value
-        form = page.locator("form:has(input[name=imageBin])").first
-        action = await form.evaluate("form => form.action")
-        if not page.url.startswith(_ENTRY) or not _upload_form(action):
-            raise ProviderError("必应识图上传地址发生变化")
-        ready = asyncio.Event()
-        result_id = ""
-        blocked = False
-
-        def on_response(response: Any) -> None:
-            nonlocal result_id, blocked
-            if response.request.resource_type != "document" or response.frame != page.main_frame:
-                return
-            if _upload_result(response):
-                result_id = _image_id(response.url)
-                ready.set()
-            elif response.status in {403, 429} or _bing_page(response.url, "/images"):
-                blocked = response.status in {403, 429}
-                ready.set()
-
-        page.on("response", on_response)
-        try:
-            await chooser.set_files({"name": f"image.{ext}", "mimeType": mime, "buffer": data})
-            await ready.wait()
-        finally:
-            page.remove_listener("response", on_response)
-        if blocked:
-            raise ChallengeError("必应需要验证")
-        if not result_id:
-            raise ProviderError("必应未返回本次图片的结果页")
-        return await self._read_matches(page, result_id, max_results)
-
-    async def search(
-        self, *, image_bytes: bytes | None = None, image_url: str = "", max_results: int = 8
-    ) -> ReverseImageOutput:
-        if self._closed or not self.enabled:
-            return ReverseImageOutput(engine=self.engine, error="必应识图未启用")
-        if not image_bytes or not detect_image_mime_and_ext(image_bytes)[0]:
-            return ReverseImageOutput(engine=self.engine, error="请提供有效的图片数据")
+    @staticmethod
+    def parse_sbi_html(html_text: str, max_results: int = 8, *, legacy: bool = True) -> list[ReverseImageMatch]:
+        """读取识图面板的来源卡片，兼容旧版 SBI 页面 m 属性中的 JSON。"""
         if max_results < 1:
-            return ReverseImageOutput(engine=self.engine)
+            return []
+        root = parse_html(html_text)
+        if root is None:
+            return []
+        if root.xpath('//*[@id="captcha-form" or @id="challenge-form" or @id="b_captcha"]') or any(
+            _CHALLENGE.search(text) for text in root.xpath("//title/text() | //h1/text()")
+        ):
+            raise ChallengeError("必应需要验证")
+
+        matches: list[ReverseImageMatch] = []
+        seen: set[str] = set()
+
+        def add(raw: str, title: str, domain: str = "", snippet: str = "") -> None:
+            url = normalize_match_url(decode_bing_redirect(raw))
+            if not url or url in seen or is_bing_internal_url(url):
+                return
+            seen.add(url)
+            matches.append(ReverseImageMatch(title=title, url=url, source=domain, snippet=snippet))
+
+        panels = _PANELS(root)
+        for panel in panels:
+            for card in _CARDS(panel):
+                links = _SOURCE(card)
+                if not links:
+                    continue
+                heading = _TITLE(card)
+                title = "".join(heading[0].itertext()).strip() if heading else ""
+                add(links[0], title[:256])
+                if len(matches) >= max_results:
+                    return deduplicate_matches(matches, max_results)
+
+        # 旧调用方可以直接传入 SBI 卡片片段。线上响应只能读取本次识图面板内的 m 属性。
+        if not panels and legacy:
+            panels = [root.getroottree().getroot()]
+        for scope in panels:
+            if len(matches) >= max_results:
+                break
+            for row in json_attributes(scope, "m", ("purl", "hostPageUrl")):
+                add(
+                    str(row.get("purl") or row.get("hostPageUrl") or ""),
+                    str(row.get("t") or row.get("name") or ""),
+                    str(row.get("dm") or ""),
+                    str(row.get("desc") or ""),
+                )
+                if len(matches) >= max_results:
+                    break
+        return deduplicate_matches(matches, max_results)
+
+    @classmethod
+    def _parse_results(cls, url: str, body: bytearray, max_results: int) -> ReverseImageOutput:
+        html = body.decode("utf-8", errors="replace")
+        parts = urlsplit(url)
+        matches = cls.parse_sbi_html(html, max_results, legacy=False)
+        label = _label(url) if parts.path == "/search" else ""
+        if not matches and not label:
+            raise ProviderError("本次识图没有返回对应图片的结果")
+        return ReverseImageOutput(engine=cls.engine, matches=matches, tags=[label] if label else [])
+
+    async def _get_client(self) -> AsyncSession:
+        if self._client is None:
+            try:
+                curl_opt, requests = await run_worker(_curl_imports, workers=self._workers)
+            except ImportError:
+                raise ProviderError("必应识图需要 curl_cffi") from None
+            if self._closed:
+                raise ProviderError("必应识图已关闭")
+            if self._client is None:
+                self._client = requests.AsyncSession(
+                    impersonate="chrome",
+                    trust_env=False,
+                    discard_cookies=True,
+                    max_clients=4,
+                    timeout=self.timeout,
+                    headers=self._headers,
+                    curl_options={curl_opt.PROXY: self.proxy or "", curl_opt.NOPROXY: "" if self.proxy else "*"},
+                )
+        return self._client
+
+    async def _fetch(
+        self, client: AsyncSession, url: str, cookies: Cookies, image_bytes: bytes | None
+    ) -> tuple[bytearray, str]:
+        from curl_cffi import CurlMime
+        from curl_cffi.curl import CURL_WRITEFUNC_ERROR
+
+        body = bytearray()
+        overflow = False
+
+        def collect(chunk: bytes) -> int:
+            nonlocal overflow
+            if len(body) + len(chunk) > _MAX_PAGE_BYTES:
+                overflow = True
+                return CURL_WRITEFUNC_ERROR
+            body.extend(chunk)
+            return len(chunk)
+
+        encoded = await run_worker(base64.b64encode, image_bytes, workers=self._workers) if image_bytes else None
+        form = CurlMime() if encoded else None
         try:
-            async with asyncio.timeout(self.timeout), self._lock:
-                if self._closed:
-                    return ReverseImageOutput(engine=self.engine, error="必应识图已关闭")
-                if self._cooldown_until > time.monotonic():
-                    return ReverseImageOutput(engine=self.engine, captcha_triggered=True, error="必应识图处于冷却期")
-                session = await self._launch()
-                try:
-                    return await self._browse(session, image_bytes, max_results)
-                finally:
-                    await session.close()
-        except ChallengeError:
-            self._cooldown_until = time.monotonic() + 60
-            return ReverseImageOutput(engine=self.engine, captcha_triggered=True, error="必应需要验证")
-        except ProviderError as exc:
-            error = str(exc)
-        except ImportError:
-            error = "必应识图需要 Playwright 和浏览器"
-        except TimeoutError:
-            error = "必应识图超时"
-        except Exception as exc:
-            logger.warning("必应识图失败 (%s)", type(exc).__name__)
-            error = "暂时无法读取必应识图结果"
-        return ReverseImageOutput(engine=self.engine, error=error)
+            if form is not None:
+                form.addpart("imgurl", data=b"")
+                form.addpart("cbir", data=b"sbi")
+                form.addpart("imageBin", data=encoded)
+            response = await client.request(
+                "POST" if form else "GET",
+                url,
+                multipart=form,
+                cookies=cookies,
+                allow_redirects=False,
+                content_callback=collect,
+            )
+        except OSError:
+            if overflow:
+                raise ResponseTooLarge from None
+            raise
+        finally:
+            if form is not None:
+                form.close()
+        target = check_status(response.status_code, response.headers.get("location", ""))
+        cookies.update(response.cookies)
+        return body, target
+
+    async def _search(self, image_bytes: bytes | None, image_url: str, max_results: int) -> ReverseImageOutput:
+        client = await self._get_client()
+        from curl_cffi.requests import Cookies
+
+        # 同一张图的上传和结果页需要延续会话，不能在并发识图之间共享 Cookie。
+        cookies = Cookies()
+        if image_bytes:
+            params = {"iss": "sbiupload", "sbisrc": "ImgPicker"}
+        else:
+            params = {"iss": "sbi", "sbisrc": "UrlPaste", "q": f"imgurl:{image_url}"}
+        url = _BING_SBI_URL + "?" + urlencode({"view": "detailv2", "FORM": "SBIVSP", "idpbck": "1", **params})
+        for _ in range(4):
+            body, target = await self._fetch(client, url, cookies, image_bytes)
+            image_bytes = None
+            if not target:
+                return await run_worker(self._parse_results, url, body, max_results, workers=self._workers)
+            url = _result_url(url, target)
+        raise ProviderError("必应识图跳转次数过多")
 
     async def aclose(self) -> None:
-        self._closed = True
-        async with self._lock:
-            if self._cleanups:
-                await asyncio.gather(*tuple(self._cleanups), return_exceptions=True)
+        await super().aclose()
+        if self._client is not None:
+            await self._client.close()
+            self._client = None

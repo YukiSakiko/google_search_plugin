@@ -116,9 +116,9 @@ def is_host_in(url: str, blocked_hosts: tuple[str, ...]) -> bool:
     return not host or any(host == site or host.endswith("." + site) for site in blocked_hosts)
 
 
-def json_attributes(html_text: str, attr: str, fields: tuple[str, ...]) -> Iterator[dict[str, Any]]:
+def json_attributes(html_text: str | etree._Element, attr: str, fields: tuple[str, ...]) -> Iterator[dict[str, Any]]:
     """逐个读取属性中的结构化数据，单个坏卡片不影响后续结果。"""
-    root = etree.HTML(html_text, parser=etree.HTMLParser(no_network=True))
+    root = etree.HTML(html_text, parser=etree.HTMLParser(no_network=True)) if isinstance(html_text, str) else html_text
     if root is None:
         return
     for el in root.iterfind(f".//*[@{attr}]"):
