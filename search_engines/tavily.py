@@ -1,10 +1,9 @@
 from __future__ import annotations
 
-from typing import Any
-
 from ..core.urls import is_http_url
 from .api_base import JsonApiEngine, as_rows, as_text
 from .base import SearchResult, tidy_text
+from .registry import EngineInput
 
 
 class TavilyEngine(JsonApiEngine):
@@ -14,7 +13,7 @@ class TavilyEngine(JsonApiEngine):
     SEARCH_ENDPOINT = "/search"
     KEY_HEADER = None
 
-    def __init__(self, config: dict[str, Any] | None = None) -> None:
+    def __init__(self, config: EngineInput | None = None) -> None:
         super().__init__(config)
         self.search_depth = self.config.get("search_depth", "basic")
         self.include_raw_content = self.config.get("include_raw_content", False)

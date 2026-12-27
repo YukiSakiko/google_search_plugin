@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
+from itertools import islice
+from urllib.parse import SplitResult, parse_qs, urlencode, urlsplit
 import asyncio
 import logging
 import re
 import time
-from itertools import islice
-from typing import Any
-from urllib.parse import SplitResult, parse_qs, urlencode, urlsplit
 
 from lxml import etree
 from lxml.html import HtmlElement
@@ -18,6 +17,7 @@ from ..core.html import parse_html
 from ..core.urls import ParsedUrl, parse_http_url
 from .base import SearchResult, tidy_text
 from .html_base import HtmlSearchEngine, HtmlStatusError, css_class, result_section
+from .registry import EngineInput
 
 logger = logging.getLogger(__name__)
 _SUBDOMAIN_BY_LANG = {
@@ -46,7 +46,7 @@ _INTERNAL_SUFFIXES = tuple(f".{domain}" for domain in GOOGLE_INTERNAL_HOSTS)
 class GoogleEngine(HtmlSearchEngine):
     _hosts = frozenset(f"www.{host}" for host in GOOGLE_SEARCH_DOMAINS)
 
-    def __init__(self, config: dict[str, Any] | None = None) -> None:
+    def __init__(self, config: EngineInput | None = None) -> None:
         super().__init__(config)
         self.language = normalize_google_language(self.config.get("language") or "")
         self._domain = _SUBDOMAIN_BY_LANG.get(self.language, "www.google.com")

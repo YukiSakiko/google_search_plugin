@@ -1,10 +1,21 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 from ..core.urls import is_http_url
 from .api_base import JsonApiEngine, as_rows, as_text
 from .base import SearchResult, tidy_text
+from .registry import EngineInput
+
+
+def _json_params(value: Any) -> Any:
+    """请求体只在引擎构造时从只读配置转换一次。"""
+    if isinstance(value, Mapping):
+        return {key: _json_params(item) for key, item in value.items()}
+    if isinstance(value, tuple):
+        return list(map(_json_params, value))
+    return value
 
 
 class AnySearchEngine(JsonApiEngine):
@@ -16,20 +27,23 @@ class AnySearchEngine(JsonApiEngine):
     BASE_URL = "https://api.anysearch.com"
     SEARCH_ENDPOINT = "/v1/search"
 
-    def __init__(self, config: dict[str, Any] | None = None) -> None:
+    def __init__(self, config: EngineInput | None = None) -> None:
         super().__init__(config)
         self.tag = str(self.config.get("tag") or "").strip()
         self.zone = str(self.config.get("zone") or "").strip()
         self.language = str(self.config.get("language") or "").strip()
         params = self.config.get("params")
-        self.params = {} if params is None else params
+        if params is None:
+            self.params = {}
+        elif isinstance(params, Mapping):
+            self.params = _json_params(params)
+        else:
+            raise ValueError("AnySearch params must be a JSON object.")
         self.format = self.config.get("format") or "json"
         if self.zone == "auto":
             self.zone = ""
         if self.zone not in ("", "cn", "intl"):
             raise ValueError("AnySearch zone must be empty, cn, or intl.")
-        if not isinstance(self.params, dict):
-            raise ValueError("AnySearch params must be a JSON object.")
         if self.format not in ("json", "markdown"):
             raise ValueError("AnySearch format must be json or markdown.")
 

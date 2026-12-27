@@ -5,6 +5,7 @@ from typing import Any
 from ..core.urls import is_http_url
 from .api_base import JsonApiEngine, as_rows, as_text
 from .base import SearchResult, tidy_text
+from .registry import EngineInput
 
 
 class KeenableEngine(JsonApiEngine):
@@ -18,7 +19,7 @@ class KeenableEngine(JsonApiEngine):
     PUBLIC_ENDPOINT = "/v1/search/public"
     CLIENT_TITLE = "google_search_plugin"
 
-    def __init__(self, config: dict[str, Any] | None = None) -> None:
+    def __init__(self, config: EngineInput | None = None) -> None:
         super().__init__(config)
         self.published_after = as_text(self.config.get("published_after"))
 

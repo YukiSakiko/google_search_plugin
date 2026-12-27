@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from html import unescape
+from typing import Any
+from urllib.parse import urlencode
 import asyncio
 import json
 import logging
 import re
 import time
-from collections.abc import Iterator
-from html import unescape
-from typing import Any
-from urllib.parse import urlencode
 
 from lxml import etree
 
@@ -18,6 +18,7 @@ from ..core.html import parse_html
 from ..core.urls import decode_bing_redirect
 from .base import SearchResult, image_candidate_limit, tidy_text
 from .html_base import HtmlSearchEngine, HtmlStatusError, css_class, image_url, result_section
+from .registry import EngineInput
 
 logger = logging.getLogger(__name__)
 _ENGLISH_WORDS = (
@@ -71,7 +72,7 @@ class BingEngine(HtmlSearchEngine):
     _hosts = frozenset({"cn.bing.com", "www.bing.com"})
     base_urls = ("https://cn.bing.com", "https://www.bing.com")
 
-    def __init__(self, config: dict[str, Any] | None = None) -> None:
+    def __init__(self, config: EngineInput | None = None) -> None:
         super().__init__(config)
         self.region = self.config.get("region", "zh-CN")
         self._cooldowns: dict[tuple[str, str], float] = {}

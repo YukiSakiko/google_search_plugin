@@ -2,20 +2,14 @@
 
 from __future__ import annotations
 
-import asyncio
-import logging
 from dataclasses import dataclass
 from time import monotonic
 from typing import TYPE_CHECKING, Any, NamedTuple
+import asyncio
+import logging
 
 from ..search_engines.protocols import DeliveryMode, SearchRequest
-from ..search_engines.registry import ENGINE_SPECS
-from ..search_engines.registry import (
-    build_common_cfg as _build_common_cfg,
-)
-from ..search_engines.registry import (
-    build_engine_dict as _build_engine_dict,
-)
+from ..search_engines.registry import ENGINE_SPECS, EngineRegistry
 
 if TYPE_CHECKING:
     from ..config import EnginesSection, SearchBackendSection
@@ -83,7 +77,7 @@ class SearchResponse(NamedTuple):
         return None
 
 
-class EngineChain:
+class EngineChain(EngineRegistry):
     """同一套配置内按需构建并复用网页、图片和正文引擎。"""
 
     def __init__(
@@ -95,44 +89,10 @@ class EngineChain:
         transport: HttpTransport | None = None,
         workers: WorkerPool | None = None,
     ) -> None:
-        self._engines_cfg = engines
-        self._backend_cfg = backend
-        self._deepseek_timeout = max(45, llm_timeout_seconds)
-        self._common = _build_common_cfg(backend)
-        if transport is not None:
-            self._common["_transport"] = transport
-        if workers is not None:
-            self._common["_workers"] = workers
-        self._active_engines = tuple(name for name in backend.engine_ids if getattr(engines, f"{name}_enabled"))
+        super().__init__(
+            engines, backend, llm_timeout_seconds=llm_timeout_seconds, transport=transport, workers=workers
+        )
         self._circuits = {name: _Circuit() for name in self._active_engines}
-        self._instances: dict[str, Any] = {}
-        self._unavailable: set[str] = set()
-
-    def get_engine(self, name: str) -> Any:
-        if name not in self._instances:
-            spec = ENGINE_SPECS[name]
-            config = _build_engine_dict(name, self._engines_cfg, self._common)
-            if name in self._circuits:
-                config["_raise_api_errors"] = True
-            if name == "you_contents":
-                config["timeout"] = self._backend_cfg.content_timeout
-            elif name == "deepseek":
-                config["timeout"] = self._deepseek_timeout
-            self._instances[name] = spec.create(config)
-        return self._instances[name]
-
-    def get_optional_engine(self, name: str) -> Any | None:
-        """可选能力首次使用时构造。失败只影响本配置快照中的该服务，直接 get_engine 仍会抛错。"""
-        if name in self._unavailable:
-            return None
-        try:
-            return self.get_engine(name)
-        except Exception as exc:  # noqa: BLE001 - 第三方引擎导入或构造失败，不能记录包含凭据的异常文本。
-            if name not in ENGINE_SPECS:
-                raise
-            self._unavailable.add(name)
-            logger.warning("%s 初始化失败，已跳过该服务 (%s)", name, type(exc).__name__)
-            return None
 
     def __getattr__(self, name: str) -> Any:
         """兼容原有的 chain.bing、chain.you_contents 等访问方式。"""

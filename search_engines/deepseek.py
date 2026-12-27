@@ -6,6 +6,7 @@ from typing import Any
 from ..core.urls import is_http_url
 from .api_base import JsonApiEngine, as_rows, as_text
 from .base import SearchResult, tidy_text
+from .registry import EngineInput
 
 
 def _tool_error(value: Any) -> bool:
@@ -21,7 +22,7 @@ class DeepSeekEngine(JsonApiEngine):
 
     KEY_HEADER = "x-api-key"
 
-    def __init__(self, config: dict[str, Any] | None = None) -> None:
+    def __init__(self, config: EngineInput | None = None) -> None:
         super().__init__(config)
         self.base_url = self._resolve_endpoint_url(self.config.get("base_url") or "https://api.deepseek.com")
         self.model = self.config.get("model") or "deepseek-chat"

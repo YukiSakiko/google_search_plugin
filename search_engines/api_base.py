@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
+from typing import Any
 import asyncio
 import json
 import logging
 import math
 import time
-from contextlib import nullcontext
-from datetime import UTC, datetime
-from email.utils import parsedate_to_datetime
-from typing import Any
 
 import aiohttp
 
@@ -18,6 +18,7 @@ from ..core.http import read_limited, session_scope
 from ..core.urls import parse_http_url
 from ..core.workers import run_worker
 from .base import ApiKeyMixin, result_limit
+from .registry import EngineInput
 
 _MAX_JSON_BYTES = 4 * 1024 * 1024
 
@@ -60,7 +61,7 @@ class JsonApiEngine(ApiKeyMixin):
     KEY_STATUSES = frozenset({401, 402, 403, 429})
     SHARED_QUOTA_STATUSES: frozenset[int] = frozenset()
 
-    def __init__(self, config: dict[str, Any] | None = None) -> None:
+    def __init__(self, config: EngineInput | None = None) -> None:
         self.config = config or {}
         self._init_api_keys(self.config)
         timeout = float(self.config.get("timeout") or 10)
@@ -101,7 +102,7 @@ class JsonApiEngine(ApiKeyMixin):
             self._quota_retry_at = max(self._quota_retry_at, until)
             return False
         self._key_cooldowns[key] = max(self._key_cooldowns.get(key, 0), until)
-        if len(self._key_cooldowns) == len(self.api_keys):
+        if len(self._key_cooldowns) == len(self._api_keys):
             self._all_keys_retry_at = min(self._key_cooldowns.values())
         return True
 

@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import random
-import re
 from collections.abc import Callable
 from typing import Any, TypeVar
 from urllib.parse import SplitResult
+import random
+import re
 
 import aiohttp
 
@@ -15,6 +15,7 @@ from ..core.http import read_limited, session_scope
 from ..core.urls import normalize_url, parse_http_url
 from ..core.workers import run_worker
 from .base import BaseSearchEngine
+from .registry import EngineInput
 
 _T = TypeVar("_T")
 _MAX_SERP_BYTES = 4 * 1024 * 1024
@@ -69,7 +70,7 @@ class HtmlStatusError(OSError):
 class HtmlSearchEngine(BaseSearchEngine):
     _hosts: frozenset[str] = frozenset()
 
-    def __init__(self, config: dict[str, Any] | None = None) -> None:
+    def __init__(self, config: EngineInput | None = None) -> None:
         super().__init__(config)
         self.headers = {"Accept": "text/html,application/xhtml+xml,*/*;q=0.8", "Accept-Language": "en-GB,en;q=0.5"}
         self._agents = self.config.get("user_agents") or (_DEFAULT_USER_AGENT,)

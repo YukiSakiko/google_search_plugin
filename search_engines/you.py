@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Iterable
 from itertools import chain
 from typing import Any
+import asyncio
 
 from ..core.http import session_scope
 from ..core.urls import is_http_url
 from .api_base import JsonApiEngine, as_rows, as_text
 from .base import SearchResult, image_candidate_limit, tidy_text
+from .registry import EngineInput
 
 
 def _first_snippet(value: Any) -> str:
@@ -95,10 +96,9 @@ class YouContentsClient(JsonApiEngine):
     BASE_URL = "https://ydc-index.io"
     CONTENTS_ENDPOINT = "/v1/contents"
 
-    def __init__(self, config: dict[str, Any] | None = None) -> None:
+    def __init__(self, config: EngineInput | None = None) -> None:
         super().__init__(config)
         self.format = "html" if self.config.get("format") == "html" else "markdown"
-        self.force = bool(self.config.get("force", False))
         self._slots = asyncio.Semaphore(3)
 
     async def fetch_contents(self, urls: list[str]) -> dict[str, str]:

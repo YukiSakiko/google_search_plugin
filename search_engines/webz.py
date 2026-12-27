@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-import os
 from datetime import UTC, datetime, timedelta
 from typing import Any
+import os
 
 from ..core.urls import is_http_url
 from .api_base import JsonApiEngine, as_rows, as_text
 from .base import SearchResult, tidy_text
+from .registry import EngineConfig, EngineInput
 
 _MAX_QUERY_CHARS = 750
 _MAX_QUERY_WORDS = 100
@@ -28,7 +29,7 @@ class WebzEngine(JsonApiEngine):
     BASE_URL = "https://api.webz.io"
     SEARCH_ENDPOINT = "/api/news/context"
 
-    def __init__(self, config: dict[str, Any] | None = None) -> None:
+    def __init__(self, config: EngineInput | None = None) -> None:
         super().__init__(config)
         self.days = self._clamp_days(self.config.get("days", _MAX_DAYS))
         self.language = self._clean_token(self.config.get("language"), lower=True)
@@ -50,7 +51,7 @@ class WebzEngine(JsonApiEngine):
 
     def _iter_api_keys(self) -> list[str]:
         # 兼容 4.x 文档中的环境变量。已配置密钥时绝不改用环境凭据。
-        if self.api_keys:
+        if self._api_keys:
             return super()._iter_api_keys()
         token = self._env_token()
         return [token] if token else []
@@ -112,11 +113,13 @@ class WebzEngine(JsonApiEngine):
 
     def _string_list(self, field: str) -> list[str]:
         value = self.config.get(field) or []
+        if isinstance(self.config, EngineConfig) and isinstance(value, tuple):
+            return list(value)
         if isinstance(value, str):
             value = [value]
         if not isinstance(value, list):
             return []
-        return list(dict.fromkeys(token for item in value if (token := as_text(item))))
+        return list(dict.fromkeys(token for item in value if isinstance(item, str) and (token := item.strip())))
 
     @staticmethod
     def _clean_token(value: Any, *, lower: bool) -> str:

@@ -5,6 +5,7 @@ from typing import Any
 from ..core.urls import is_http_url
 from .api_base import JsonApiEngine, as_rows, as_text
 from .base import SearchResult, tidy_text
+from .registry import EngineConfig, EngineInput
 
 
 class ExaEngine(JsonApiEngine):
@@ -14,7 +15,7 @@ class ExaEngine(JsonApiEngine):
     BASE_URL = "https://api.exa.ai"
     SEARCH_ENDPOINT = "/search"
 
-    def __init__(self, config: dict[str, Any] | None = None) -> None:
+    def __init__(self, config: EngineInput | None = None) -> None:
         super().__init__(config)
         self.search_type = self.config.get("search_type") or "auto"
         self.include_highlights = self.config.get("include_highlights", True)
@@ -46,6 +47,8 @@ class ExaEngine(JsonApiEngine):
         value = self.config.get(field)
         if value is None:
             return []
+        if isinstance(self.config, EngineConfig) and isinstance(value, tuple):
+            return list(value)
         if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
             raise ValueError(f"Exa {field} must be a list of strings.")
         return list(dict.fromkeys(item.strip() for item in value if item.strip()))

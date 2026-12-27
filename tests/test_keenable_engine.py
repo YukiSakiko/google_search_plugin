@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
+from unittest.mock import patch
 import asyncio
 import json
 import unittest
-from unittest.mock import patch
 
 from plugins.google_search_plugin.config import EnginesSection, SearchBackendSection
-from plugins.google_search_plugin.pipelines.engine_chain import _build_common_cfg, _build_engine_dict
 from plugins.google_search_plugin.search_engines.keenable import KeenableEngine
+from plugins.google_search_plugin.search_engines.registry import EngineRegistry
 from provider_http import response_context, session_context
 
 ROWS = {
@@ -194,17 +194,17 @@ class KeenableConfigTests(unittest.TestCase):
         engines = EnginesSection()
         self.assertFalse(engines.keenable_enabled)
         self.assertEqual(SearchBackendSection().default_engine, "bing")
-        common = _build_common_cfg(SearchBackendSection())
-        self.assertEqual(
-            _build_engine_dict("keenable", engines, common),
-            {**common, "enabled": False, "api_keys": [], "published_after": ""},
-        )
+        registry = EngineRegistry(engines, SearchBackendSection())
+        self.assertNotIn("keenable", registry._active_engines)
+        self.assertEqual(registry.config_for("keenable").options, {"published_after": ""})
+        self.assertFalse(registry.config_for("keenable").api_keys)
 
     def test_keenable_options_are_passed(self) -> None:
         engines = EnginesSection(keenable_enabled=True, keenable_api_keys=["k"], keenable_published_after="1mo")
-        cfg = _build_engine_dict("keenable", engines, _build_common_cfg(SearchBackendSection()))
-        self.assertTrue(cfg["enabled"])
-        self.assertEqual(cfg["api_keys"], ["k"])
+        registry = EngineRegistry(engines, SearchBackendSection())
+        self.assertIn("keenable", registry._active_engines)
+        cfg = registry.config_for("keenable")
+        self.assertEqual(cfg["api_keys"], ("k",))
         self.assertEqual(cfg["published_after"], "1mo")
 
 

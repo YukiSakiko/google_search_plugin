@@ -3,7 +3,7 @@ from unittest.mock import patch
 
 from plugins.google_search_plugin import search_engines
 from plugins.google_search_plugin.config import ENGINE_LABELS, EnginesSection, SearchBackendSection
-from plugins.google_search_plugin.search_engines.registry import ENGINE_SPECS, build_common_cfg, build_engine_dict
+from plugins.google_search_plugin.search_engines.registry import ENGINE_SPECS, EngineRegistry
 
 
 class RegistryTests(TestCase):
@@ -21,15 +21,16 @@ class RegistryTests(TestCase):
     def test_config_mapping_does_not_import_or_copy_unrelated_credentials(self):
         with patch("plugins.google_search_plugin.search_engines.registry.import_module") as imported:
             engines = EnginesSection(you_api_keys=["you"], exa_api_keys=["exa"])
-            common = build_common_cfg(SearchBackendSection(user_agents=["test-agent"]))
+            registry = EngineRegistry(engines, SearchBackendSection(user_agents=["test-agent"]))
             for name in ENGINE_SPECS:
-                cfg = build_engine_dict(name, engines, common)
+                cfg = registry.config_for(name)
                 self.assertEqual(tuple(cfg["user_agents"]), ("test-agent",))
                 if name.startswith("you"):
-                    self.assertEqual(cfg["api_keys"], ["you"])
+                    self.assertEqual(cfg["api_keys"], ("you",))
                     self.assertNotIn("contents_enabled", cfg)
+                    self.assertNotIn("force", cfg)
                 elif name != "exa":
                     self.assertFalse(cfg.get("api_keys"))
             imported.assert_not_called()
             with self.assertRaises(ValueError):
-                build_engine_dict("unknown", engines, common)
+                registry.config_for("unknown")

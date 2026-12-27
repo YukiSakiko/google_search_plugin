@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
+from html import unescape
+from urllib.parse import urlencode, urlsplit
 import asyncio
 import json
 import logging
 import re
 import time
-from html import unescape
-from typing import Any
-from urllib.parse import urlencode, urlsplit
 
 from lxml import etree
 
@@ -17,6 +16,7 @@ from ..core.html import parse_html
 from ..core.urls import normalize_url, parse_http_url
 from .base import SearchResult, image_candidate_limit, tidy_text
 from .html_base import HtmlSearchEngine, HtmlStatusError, css_class, image_url, result_section
+from .registry import EngineInput
 
 logger = logging.getLogger(__name__)
 _BASE = "https://www.sogou.com"
@@ -38,7 +38,7 @@ class SogouEngine(HtmlSearchEngine):
     IMAGE_BASE_URL = "https://pic.sogou.com"
     _hosts = _LINK_HOSTS | {"pic.sogou.com"}
 
-    def __init__(self, config: dict[str, Any] | None = None) -> None:
+    def __init__(self, config: EngineInput | None = None) -> None:
         super().__init__(config)
         self.headers["Accept-Language"] = "zh-CN,zh;q=0.9,en;q=0.8"
         self._redirect_slots = asyncio.Semaphore(6)

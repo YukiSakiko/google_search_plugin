@@ -1,10 +1,11 @@
+from dataclasses import dataclass
+from typing import Any
 import math
 import random
 import unicodedata
-from dataclasses import dataclass
-from typing import Any
 
 from ..core.urls import is_http_url, normalize_url
+from .registry import EngineConfig, EngineInput
 
 IMAGE_CANDIDATE_BATCH_SIZE = 8
 
@@ -34,23 +35,23 @@ def load_api_keys(config: dict[str, Any]) -> list[str]:
 
 
 class ApiKeyMixin:
-    api_keys: list[str]
+    _api_keys: tuple[str, ...]
 
-    def _init_api_keys(self, config: dict[str, Any]) -> None:
-        self.api_keys = load_api_keys(config)
+    def _init_api_keys(self, config: EngineInput) -> None:
+        self._api_keys = config.api_keys if isinstance(config, EngineConfig) else tuple(load_api_keys(config))
+
+    @property
+    def api_keys(self) -> list[str]:
+        """独立调用保留列表接口，修改返回值不会改变运行中的密钥。"""
+        return list(self._api_keys)
 
     def has_api_keys(self) -> bool:
-        return bool(self.api_keys)
-
-    def _pick_api_key(self) -> str | None:
-        if not self.api_keys:
-            return None
-        return random.choice(self.api_keys)
+        return bool(self._api_keys)
 
     def _iter_api_keys(self) -> list[str]:
-        if not self.api_keys:
+        if not self._api_keys:
             return []
-        return random.sample(self.api_keys, k=len(self.api_keys))
+        return random.sample(self._api_keys, k=len(self._api_keys))
 
 
 def mask_api_key(api_key: str | None) -> str:
@@ -79,12 +80,12 @@ class SearchResult:
 class BaseSearchEngine:
     """搜索引擎基类"""
 
-    config: dict[str, Any]
+    config: EngineInput
     TIMEOUT: float
     max_results: int
     proxy: str | None
 
-    def __init__(self, config: dict[str, Any] | None = None) -> None:
+    def __init__(self, config: EngineInput | None = None) -> None:
         self.config = config or {}
         timeout = self.config.get("timeout") or 10
         self.TIMEOUT = timeout if math.isfinite(timeout) and timeout > 0 else 10
