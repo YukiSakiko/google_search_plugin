@@ -14,7 +14,12 @@ import sys
 import search_engines
 from search_engines import BingEngine, DuckDuckGoEngine
 from plugins.google_search_plugin import search_engines as canonical
+from plugins.google_search_plugin import pipelines
+from plugins.google_search_plugin.pipelines import SearchPipeline
+from plugins.google_search_plugin.pipelines.search_pipeline import SearchPipeline as Direct
 assert canonical is search_engines
+assert SearchPipeline is Direct
+assert all(getattr(pipelines, name) for name in pipelines.__all__)
 assert canonical.BingEngine is BingEngine
 assert canonical.DuckDuckGoEngine is DuckDuckGoEngine
 assert not set(sys.modules).intersection({'curl_cffi', 'ddgs', 'playwright'})
