@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 from maibot_sdk import PluginContext
 
 from plugins.google_search_plugin.config import ModelsSection
-from plugins.google_search_plugin.pipelines.llm_runner import LLMCallError, LLMRunner
+from plugins.google_search_plugin.pipelines.llm_runner import LLMCallError, LLMRunner, _unwrap_rpc_result
 
 
 class LLMRunnerTests(unittest.IsolatedAsyncioTestCase):
@@ -51,6 +51,15 @@ class LLMRunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.runner.generate("q"), "payload")
         self.rpc.return_value = {"success": True, "response": " \n \t"}
         self.assertEqual(await self.runner.generate("q"), "")
+
+    async def test_outer_failure_is_preserved_and_reported_without_exposing_the_payload(self):
+        response = {"success": False, "error": "rate limit", "result": {"success": True, "response": "private"}}
+        self.assertIs(_unwrap_rpc_result(response), response)
+        self.rpc.return_value = response
+        with self.assertLogs(level="WARNING") as logs, self.assertRaisesRegex(LLMCallError, "频繁"):
+            await self.runner.generate("q")
+        self.assertIn("限流", str(logs.output))
+        self.assertNotIn("private", str(logs.output))
 
     async def test_timeout_is_distinct_from_cancellation(self):
         self.rpc.side_effect = TimeoutError
