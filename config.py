@@ -17,7 +17,7 @@ from maibot_sdk import Field, PluginConfigBase
 
 from .config_migration import (
     ENGINE_LABELS,
-    LEGACY_ENGINE_ORDER as LEGACY_ENGINE_ORDER,
+    LEGACY_ENGINE_ORDER,
     EngineId,
     legacy_engine_order,
     migrate_backend,
@@ -28,6 +28,12 @@ from .config_migration import (
 # ---------------------------------------------------------------------------
 
 PLUGIN_VERSION = json.loads(Path(__file__).with_name("_manifest.json").read_text(encoding="utf-8"))["version"]
+
+__all__ = [
+    "ENGINE_LABELS", "LEGACY_ENGINE_ORDER", "PLUGIN_VERSION", "ActionsSection", "EngineId",
+    "EngineOrderEntry", "EnginesSection", "GoogleSearchPluginConfig", "ModelsSection", "PluginSection",
+    "ReverseImageSection", "SearchBackendSection", "TranslationSection", "legacy_engine_order",
+]
 
 _ENGINE_IDS = {label: engine for engine, label in ENGINE_LABELS.items()}
 
@@ -394,7 +400,7 @@ class EnginesSection(PluginConfigBase):
         except (ValueError, RecursionError):
             raise ValueError("AnySearch 标签参数必须是合法 JSON 对象") from None
         if not isinstance(params, dict):
-            raise ValueError("AnySearch 标签参数必须是 JSON 对象")
+            raise ValueError("AnySearch 标签参数必须是 JSON 对象")  # noqa: TRY004 - 向 Pydantic 报告配置值错误。
         self._parsed_params = (raw, params)
         return params
 
@@ -458,7 +464,7 @@ class EnginesSection(PluginConfigBase):
         value = value.strip()
         if value:
             try:
-                datetime.fromisoformat(value.replace("Z", "+00:00"))
+                datetime.fromisoformat(value)
             except ValueError:
                 raise ValueError("Exa 发布日期必须是 ISO 8601 日期或时间") from None
         return value

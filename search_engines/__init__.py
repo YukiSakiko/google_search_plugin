@@ -13,7 +13,7 @@ else:
     from .registry import ENGINE_SPECS
 
     _EXPORTS = {spec.class_name: spec for spec in ENGINE_SPECS.values()}
-    __all__ = ["BaseSearchEngine", "SearchResult", *list(_EXPORTS)]
+    __all__ = ["BaseSearchEngine", "SearchResult"] + list(_EXPORTS)
 
 
 def __getattr__(name: str) -> type:

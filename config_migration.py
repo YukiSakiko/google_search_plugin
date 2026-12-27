@@ -82,12 +82,12 @@ def migrate_raw_config(config: Mapping[str, Any] | None) -> tuple[dict[str, Any]
         if old_key is None:
             continue
         if not isinstance(old_key, str):
-            raise ValueError(f"engines.{old_field} 必须是字符串")
+            raise ValueError(f"engines.{old_field} 必须是字符串")  # noqa: TRY004 - 兼容配置迁移的值错误契约。
         if not (old_key := old_key.strip()):
             continue
         keys = engines.get(list_field, [])
         if not isinstance(keys, list):
-            raise ValueError(f"engines.{list_field} 必须是密钥列表")
+            raise ValueError(f"engines.{list_field} 必须是密钥列表")  # noqa: TRY004 - 同上。
         if not any(isinstance(key, str) and key.strip() == old_key for key in keys):
             engines[list_field] = [*keys, old_key]
     raw["engines"] = engines

@@ -198,8 +198,8 @@ class RunnerConfigUpgradeTests(unittest.TestCase):
 
     def test_old_runner_rebuild_preserves_missing_and_explicit_orders(self) -> None:
         defaults = self.plugin.build_default_config()
-        bing_first = "bing deepseek tavily webz anysearch exa keenable you you_news google duckduckgo sogou".split()
-        exa_first = "exa deepseek tavily webz anysearch keenable you you_news google bing duckduckgo sogou".split()
+        bing_first = ["bing", *(name for name in LEGACY_ENGINE_ORDER if name != "bing")]
+        exa_first = ["exa", *(name for name in LEGACY_ENGINE_ORDER if name != "exa")]
         cases = ((None, exa_first), (bing_first, bing_first), (["bing", "sogou"], ["bing", "sogou"]), ([], []))
         for order, expected in cases:
             with self.subTest(order=order):
