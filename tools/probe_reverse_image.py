@@ -40,6 +40,9 @@ async def measure(args, profile):
                 setattr(cfg.search_backend, field, transport[field])
     cfg.reverse_image.google_lens_profile_dir = profile
     cfg.reverse_image.google_lens_enabled = not args.no_lens
+    if args.engine:
+        for name in ("google_lens", "yandex", "bing"):
+            setattr(cfg.reverse_image, f"{name}_enabled", name == args.engine)
     plugin = GoogleSearchPlugin()
     plugin.set_plugin_config(cfg.model_dump())
     # 模拟宿主返回的图片字段；两种输入都从真实 Tool 入口执行。
@@ -104,6 +107,7 @@ async def _measure_runs(plugin, args, data):
                     "stages": stages,
                     "matched": matched,
                     "engine": pipe.last_engine if matched else None,
+                    "source_count": body.count("](") if matched else 0,
                     "google_ai_overview": matched and "\n### Google AI 概览\n" in body,
                     "cache_hit": matched and not ran_search,
                     "mentions_python": "python" in body.lower(),
@@ -124,7 +128,9 @@ if __name__ == "__main__":
     source.add_argument("--url", default=PUBLIC_IMAGE, help="Public image that may be sent to search providers")
     source.add_argument("--public-file", type=Path, help="Public image file to upload, skipping URL download")
     parser.add_argument("--warm-runs", type=int, choices=range(6), default=2)
-    parser.add_argument("--no-lens", action="store_true", help="Measure the HTTP fallback without contacting Google")
+    providers = parser.add_mutually_exclusive_group()
+    providers.add_argument("--no-lens", action="store_true", help="Skip Google Lens")
+    providers.add_argument("--engine", choices=("google_lens", "yandex", "bing"), help="Test just one provider")
     options = parser.parse_args()
     logging.disable(logging.CRITICAL)
     with tempfile.TemporaryDirectory(prefix="maibot-lens-probe-", ignore_cleanup_errors=True) as tmp:
