@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import random
+import re
 from collections.abc import Callable
 from typing import Any, TypeVar
 from urllib.parse import SplitResult
@@ -21,11 +22,36 @@ _DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 _REDIRECTS = frozenset({301, 302, 303, 307, 308})
+_RAW_TAGS = re.compile(r"<!--|-->|<(/?)(script|style|noscript|textarea|title|template)\b", re.IGNORECASE)
 
 
 def css_class(name: str) -> str:
     """在编译好的 XPath 中按完整的 CSS 类名匹配。"""
     return f"contains(concat(' ', normalize-space(@class), ' '), ' {name} ')"
+
+
+def result_section(html: str, container: re.Pattern[str], earlier_result: re.Pattern[str]) -> str:
+    """大页面跳过结果区前的导航，结构不明确时交给完整 DOM 解析。"""
+    if len(html) < 8192 or not (match := container.search(html)):
+        return html
+    start = match.start()
+    if start < 8192 or earlier_result.search(html, 0, start):
+        return html
+    # 不能把脚本字符串、注释或模板中的 HTML 当作真实结果。
+    inside = ""
+    for token in _RAW_TAGS.finditer(html, 0, start):
+        if inside == "<!--":
+            if token[0] == "-->":
+                inside = ""
+        elif not inside and token[0] == "<!--":
+            inside = "<!--"
+        elif token[2]:
+            tag = token[2].lower()
+            if not inside and not token[1]:
+                inside = tag
+            elif inside == tag and token[1]:
+                inside = ""
+    return html if inside else html[start:]
 
 
 def image_url(raw: object, base_url: str) -> str:

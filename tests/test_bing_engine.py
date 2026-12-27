@@ -49,6 +49,17 @@ class BingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.engine._build_keywords("如何"), [])
         self.assertEqual(self.engine._parse_page_results(card("https://x.org", "unrelated"), ["org"], 1), [])
 
+    def test_large_result_section_skips_navigation_without_promoting_script_or_comment_cards(self):
+        padding = "<nav>nav item</nav>" * 500
+        fake = '<ol id="b_results">' + card("https://fake.example", "fake") + "</ol>"
+        first = card("https://example.org/page?q=a%26b", "first")
+        second = '<ol id="b_results">' + card("https://second.example.org/", "second") + "</ol>"
+        for prefix in ("", f"<script>var t = '{fake}';</script>", f"<!-- {fake} -->"):
+            with self.subTest(prefix=prefix[:10]):
+                rows = self.engine._parse_page_results(padding + prefix + first + second, [], 2)
+                self.assertEqual([r.title for r in rows], ["first", "second"])
+                self.assertEqual(rows[0].url, "https://example.org/page?q=a%26b")
+
     async def test_empty_html_and_rate_limits_only_cool_down_the_affected_variant(self):
         html = card("https://example.org", "搜索测试")
         with patch.object(

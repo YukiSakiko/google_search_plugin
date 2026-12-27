@@ -84,6 +84,19 @@ class GoogleTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await self.engine.search("uoh=3", 1), [])
         no_link.assert_awaited_once()
 
+    def test_large_page_retains_early_plain_results_and_excludes_script_cards(self):
+        padding = "<nav>item</nav>" * 800
+        plain = '<a href="https://first.example/"><h3>first</h3></a>'
+        hidden = "<script>const a='" + card("https://hidden.example/", "hidden") + "';</script>"
+        second = card("https://example.org/doc?x=%26y%23#part", "second", "摘要")
+        for prefix in ("", plain, hidden):
+            with self.subTest(prefix=prefix[:10]):
+                rows, opaque = self.engine._parse(padding + prefix + second, 3)
+                self.assertFalse(opaque)
+                self.assertEqual([r.title for r in rows], ["first", "second"] if prefix == plain else ["second"])
+                self.assertEqual(rows[-1].snippet, "摘要")
+                self.assertEqual(rows[-1].url, "https://example.org/doc?x=%26y%23#part")
+
     async def test_captcha_and_script_only_page_impose_bounded_cooldown(self):
         url = "https://www.google.com.hk/search"
         for response, duration in (

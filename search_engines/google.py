@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from itertools import islice
 from typing import Any
@@ -14,9 +15,9 @@ from lxml.html import HtmlElement
 
 from ..core.google_common import GOOGLE_INTERNAL_HOSTS, GOOGLE_SEARCH_DOMAINS, normalize_google_language
 from ..core.html import parse_html
-from ..core.urls import is_http_url
+from ..core.urls import ParsedUrl, parse_http_url
 from .base import SearchResult, tidy_text
-from .html_base import HtmlSearchEngine, HtmlStatusError, css_class
+from .html_base import HtmlSearchEngine, HtmlStatusError, css_class, result_section
 
 logger = logging.getLogger(__name__)
 _SUBDOMAIN_BY_LANG = {
@@ -36,7 +37,10 @@ _SNIPPET = etree.XPath(
     f"(.//div[({css_class('ilUpNd')} and {css_class('H66NU')}) or {css_class('VwiC3b')} or {css_class('IsZvec')} or @data-sncf]"
     f" | .//span[{css_class('aCOpRe')}])[1]"
 )
-_REDIRECTS = etree.XPath("//a[contains(@href, '/url?')]/@href")
+_REDIRECTS = etree.XPath("//a[contains(@href, '/url?') and not(.//h3)]/@href")
+_CONTAINER = re.compile(r"""<div\s+class=['"]Gx5Zad(?:\s|['"])""")
+_EARLY_RESULT = re.compile(r"<h3\b|/url\?", re.IGNORECASE)
+_INTERNAL_SUFFIXES = tuple(f".{domain}" for domain in GOOGLE_INTERNAL_HOSTS)
 
 
 class GoogleEngine(HtmlSearchEngine):
@@ -104,24 +108,31 @@ class GoogleEngine(HtmlSearchEngine):
         return "<noscript" in sample and "window.google" in sample
 
     @classmethod
-    def _clean_url(cls, raw: str) -> str:
-        if not raw:
-            return ""
+    def _parse_link(cls, raw: str) -> tuple[ParsedUrl | None, bool]:
+        """保留目标查询串，只解析一次跳转外壳及实际外链。"""
+        if raw.startswith("/url?"):
+            query = raw[5:].partition("#")[0]
+        else:
+            parsed = parse_http_url("https:" + raw if raw.startswith("//") else raw)
+            if not parsed or parsed.parts.path != "/url":
+                return parsed, False
+            host = parsed.parts.hostname
+            if host not in cls._hosts and host not in GOOGLE_SEARCH_DOMAINS:
+                return parsed, False
+            query = parsed.parts.query
         try:
-            parts = urlsplit(raw)
-            if parts.path == "/url" and (
-                not parts.netloc or parts.hostname in cls._hosts or parts.hostname in GOOGLE_SEARCH_DOMAINS
-            ):
-                params = parse_qs(parts.query, max_num_fields=128)
-                return params.get("q", [""])[0] or params.get("url", [""])[0]
+            params = parse_qs(query, max_num_fields=128)
         except ValueError:
-            return ""
-        return "https:" + raw if raw.startswith("//") else raw
+            return None, False
+        target = params.get("q", [""])[0] or params.get("url", [""])[0]
+        parsed = parse_http_url(target)
+        opaque = target.startswith("CAES") or (bool(target) and parsed is None and "3" in params.get("uoh", ()))
+        return parsed, opaque
 
-    @staticmethod
-    def _is_google_internal(url: str) -> bool:
-        host = (urlsplit(url).hostname or "").rstrip(".")
-        return any(host == domain or host.endswith("." + domain) for domain in GOOGLE_INTERNAL_HOSTS)
+    @classmethod
+    def _clean_url(cls, raw: str) -> str:
+        parsed, _ = cls._parse_link(raw)
+        return parsed.url if parsed else ""
 
     @staticmethod
     def _extract_snippet(anchor: HtmlElement) -> str:
@@ -140,19 +151,27 @@ class GoogleEngine(HtmlSearchEngine):
 
     @classmethod
     def _parse(cls, html: str, limit: int) -> tuple[list[SearchResult], bool]:
-        root = parse_html(html)
+        root = parse_html(result_section(html, _CONTAINER, _EARLY_RESULT))
         if root is None:
             return [], False
         results = []
         seen = set()
+        opaque = False
         for heading in root.iter("h3"):
             anchor = next(heading.iterancestors("a"), None)
             if anchor is None:
                 continue
-            title = tidy_text(heading.text_content())
-            url = cls._clean_url(anchor.get("href", ""))
-            if not title or not is_http_url(url) or url in seen or cls._is_google_internal(url):
+            parsed, encrypted = cls._parse_link(anchor.get("href", ""))
+            opaque |= encrypted
+            if not parsed or parsed.url in seen:
                 continue
+            host = (parsed.parts.hostname or "").rstrip(".")
+            if host in GOOGLE_INTERNAL_HOSTS or host.endswith(_INTERNAL_SUFFIXES):
+                continue
+            title = tidy_text(heading.text_content())
+            if not title:
+                continue
+            url = parsed.url
             seen.add(url)
             snippet = cls._extract_snippet(anchor)
             results.append(SearchResult(title, url, snippet, snippet, len(results)))
@@ -161,11 +180,7 @@ class GoogleEngine(HtmlSearchEngine):
         if results:
             return results, False
         # 只有实际外链变成令牌时才重试，查询词中包含 uoh=3 或 q=CAES 不算。
-        for href in _REDIRECTS(root):
-            target = cls._clean_url(href)
-            if target.startswith("CAES") or (target and not is_http_url(target) and "uoh=3" in href):
-                return [], True
-        return [], False
+        return [], opaque or any(cls._parse_link(href)[1] for href in _REDIRECTS(root))
 
     async def search(self, query: str, num_results: int) -> list[SearchResult]:
         query = query.strip()

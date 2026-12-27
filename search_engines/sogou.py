@@ -14,15 +14,17 @@ from urllib.parse import urlencode, urlsplit
 from lxml import etree
 
 from ..core.html import parse_html
-from ..core.urls import normalize_url
+from ..core.urls import normalize_url, parse_http_url
 from .base import SearchResult, image_candidate_limit, tidy_text
-from .html_base import HtmlSearchEngine, HtmlStatusError, css_class, image_url
+from .html_base import HtmlSearchEngine, HtmlStatusError, css_class, image_url, result_section
 
 logger = logging.getLogger(__name__)
 _BASE = "https://www.sogou.com"
 _LINK_HOSTS = frozenset({"sogou.com", "www.sogou.com", "m.sogou.com"})
 _REDIRECT_TIMEOUT = 3.0
-_CARDS = etree.XPath(f"//div[{css_class('vrwrap')} or {css_class('rb')}]")
+_CONTAINER = re.compile(r"""<div\s+class=['"](?:vrwrap|rb)(?:\s|['"])""")
+_EARLY_RESULT = re.compile(r"\b(?:vrwrap|rb)\b")
+_CARDS = etree.XPath(f"//div[@class][{css_class('vrwrap')} or {css_class('rb')}]")
 _TITLE = etree.XPath("(.//h3//a[@href])[1]")
 _SNIPPET = etree.XPath(f"(.//div[{css_class('fz-mid')} and {css_class('p')}] | .//*[{css_class('txt-box')}]//p)[1]")
 _IMAGES = etree.XPath(f"//*[{css_class('img-box')} or {css_class('pic-box')} or {css_class('pic')}]//img")
@@ -58,28 +60,33 @@ class SogouEngine(HtmlSearchEngine):
         return html
 
     @staticmethod
-    def _parse_page_results(html: str, limit: int) -> list[SearchResult]:
-        root = parse_html(html)
+    def _parse_page_results(html: str, limit: int) -> tuple[list[SearchResult], list[tuple[SearchResult, str]]]:
+        root = parse_html(result_section(html, _CONTAINER, _EARLY_RESULT))
         if root is None:
-            return []
+            return [], []
         results = []
+        redirects = []
         seen = set()
         for card in _CARDS(root):
             anchors = _TITLE(card)
             if not anchors:
                 continue
             href = anchors[0].get("href", "")
-            url = normalize_url(href, _BASE if href.startswith("/") else "")
+            parsed = parse_http_url(href, _BASE if href.startswith("/") else "")
             title = tidy_text(anchors[0].text_content())
-            if not title or not url or url in seen:
+            if not title or not parsed or parsed.url in seen:
                 continue
             nodes = _SNIPPET(card)
             snippet = tidy_text(nodes[0].text_content()) if nodes else ""
-            results.append(SearchResult(title, url, snippet, snippet, len(results)))
-            seen.add(url)
+            result = SearchResult(title, parsed.url, snippet, snippet, len(results))
+            results.append(result)
+            seen.add(parsed.url)
+            parts = parsed.parts
+            if parts.path == "/link" and parts.query and parts.hostname in _LINK_HOSTS:
+                redirects.append((result, parts._replace(scheme="https").geturl()))
             if len(results) >= limit:
                 break
-        return results
+        return results, redirects
 
     async def _parse_sogou_redirect(self, url: str) -> str:
         # 只读取搜狗跳转页。外部目标交由正文抓取器在公网检查后访问。
@@ -92,13 +99,10 @@ class SogouEngine(HtmlSearchEngine):
         target = unescape(match[2].replace(r"\/", "/"))
         return normalize_url(target, url if target.startswith("/") else "") or url
 
-    async def _resolve(self, row: SearchResult) -> None:
-        parts = urlsplit(row.url)
-        if parts.hostname not in _LINK_HOSTS or parts.path != "/link" or not parts.query:
-            return
+    async def _resolve(self, row: SearchResult, url: str) -> None:
         try:
             async with self._redirect_slots:
-                row.url = await self._parse_sogou_redirect(parts._replace(scheme="https").geturl())
+                row.url = await self._parse_sogou_redirect(url)
         except (ValueError, OSError) as exc:
             # 原始搜狗地址仍可在浏览器中打开，单个站点超时不应丢掉整页结果。
             logger.debug("搜狗跳转解析失败，异常类型 %s", type(exc).__name__)
@@ -113,13 +117,13 @@ class SogouEngine(HtmlSearchEngine):
         try:
             async with asyncio.timeout_at(deadline):
                 html = await self._get_next_page(query.strip())
-                results = await self._parse_in_worker(self._parse_page_results, html, limit)
+                results, redirects = await self._parse_in_worker(self._parse_page_results, html, limit)
                 del html
                 # 跳转解析是可选步骤。提前结束，避免引擎链到期时连同已取得的结果一起取消。
                 remaining = deadline - loop.time()
-                if results and remaining > 0:
+                if redirects and remaining > 0:
                     async with asyncio.timeout(min(_REDIRECT_TIMEOUT, remaining / 2)):
-                        await asyncio.gather(*(self._resolve(result) for result in results))
+                        await asyncio.gather(*(self._resolve(row, url) for row, url in redirects))
         except (OSError, ValueError) as exc:
             if not results and self.config.get("_raise_api_errors"):
                 raise

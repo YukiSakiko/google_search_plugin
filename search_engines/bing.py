@@ -15,7 +15,7 @@ from lxml import etree
 from ..core.html import parse_html
 from ..core.urls import decode_bing_redirect
 from .base import SearchResult, image_candidate_limit, tidy_text
-from .html_base import HtmlSearchEngine, HtmlStatusError, css_class, image_url
+from .html_base import HtmlSearchEngine, HtmlStatusError, css_class, image_url, result_section
 
 logger = logging.getLogger(__name__)
 _ENGLISH_WORDS = (
@@ -26,7 +26,9 @@ _CHINESE_WORDS = "的 了 是 在 我 你 他 她 它 和 与 或 但 如果 怎
 _STOPWORDS_EN = frozenset(_ENGLISH_WORDS.split())
 _STOPWORDS_ZH = frozenset(_CHINESE_WORDS.split())
 _CJK = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
-_CARDS = etree.XPath(f"//*[{css_class('b_algo')}]")
+_CONTAINER = re.compile(r"""<ol\s+id=['"]b_results['"]|<(?:li|div)\s+class=['"]b_algo(?:\s|['"])""")
+_EARLY_RESULT = re.compile("b_algo")
+_CARDS = etree.XPath(f"//*[@class][{css_class('b_algo')}]")
 _TITLE = etree.XPath("(.//h2//a[@href] | .//h3//a[@href])[1]")
 _CAPTION = etree.XPath(f"(.//*[{css_class('b_caption')}]//p)[1]")
 _OTHER_TEXT = etree.XPath(
@@ -74,7 +76,7 @@ class BingEngine(HtmlSearchEngine):
 
     @classmethod
     def _parse_page_results(cls, html: str, keywords: list[str], limit: int) -> list[SearchResult]:
-        root = parse_html(html)
+        root = parse_html(result_section(html, _CONTAINER, _EARLY_RESULT))
         if root is None:
             return []
         results = []
