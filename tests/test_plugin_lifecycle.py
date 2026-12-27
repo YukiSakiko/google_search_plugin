@@ -63,7 +63,7 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             registered,
             {
-                "web_search": 420_000,
+                "web_search": 720_000,
                 "abbreviation_translate": 65_000,
                 "reverse_image_search": 60_000,
                 "image_search": 30_000,
@@ -105,6 +105,38 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         await check_budget("abbreviation_translate", 63)
         await check_budget("reverse_image_search", 58)
         await check_budget("image_search", 28)
+
+    async def test_optional_contents_initialization_does_not_block_the_search_pipeline(self):
+        self.raw["engines"].update(you_contents_enabled=True, you_api_keys=["fixture"])
+        await self.update()
+        runtime = self.plugin._runtime
+        with patch.object(runtime.chain, "get_engine", side_effect=ImportError("missing")) as build:
+            pipeline = runtime.search
+            build.assert_not_called()
+            self.assertEqual(await runtime.fetcher._fetch_you(["https://example.org"], "you"), {})
+            self.assertEqual(await runtime.fetcher._fetch_you(["https://example.org"], "you"), {})
+            build.assert_called_once_with("you_contents")
+            self.assertIs(pipeline, runtime.search)
+
+    async def test_hot_reload_updates_generation_deadline_and_replaces_public_pool(self):
+        from plugins.google_search_plugin.tool_handlers import _tool_budget
+
+        self.raw["engines"].update(deepseek_enabled=True, deepseek_api_keys=["fixture"])
+        self.raw["search_backend"].update(engine_order=["deepseek", "bing"], proxy="http://example.org")
+        self.raw["models"]["llm_timeout_seconds"] = 70
+        await self.update()
+        previous = self.plugin._runtime
+        self.assertEqual(previous.chain.deepseek.TIMEOUT, 70)
+        self.assertEqual(_tool_budget("web_search", previous.config, False), 40 + 70 + 10 + 70 + 15)
+        self.raw["models"]["llm_timeout_seconds"] = 80
+        self.raw["search_backend"]["strict_proxy_pinning"] = False
+        await self.update()
+        await self.plugin._retired.join()
+        current = self.plugin._runtime
+        self.assertEqual(current.chain.deepseek.TIMEOUT, 80)
+        self.assertIsNot(current.fetch_pool, previous.fetch_pool)
+        self.assertTrue(previous.fetch_pool._closed)
+        self.assertFalse(current.fetch_pool.strict_proxy_pinning)
 
     async def test_tool_deadline_releases_runtime_and_external_cancel_propagates(self):
         runtime = self.plugin._runtime

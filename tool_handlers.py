@@ -13,6 +13,7 @@ from maibot_sdk import Tool
 from maibot_sdk.types import ToolParameterInfo, ToolParamType
 
 from .core.urls import is_http_url
+from .pipelines.engine_chain import search_time_budget
 from .pipelines.public_fetch import MAX_IMAGE_BYTES
 
 if TYPE_CHECKING:
@@ -26,7 +27,7 @@ _WEB_OVERHEAD = 15
 _TRANSLATION_OVERHEAD = 5
 _RPC_MARGIN = 2
 TOOL_RPC_LIMITS = {
-    "web_search": _SEARCH_LIMIT + 60 + 300 + _WEB_OVERHEAD,
+    "web_search": _SEARCH_LIMIT + 60 + 2 * 300 + _WEB_OVERHEAD,
     "abbreviation_translate": 60 + _TRANSLATION_OVERHEAD,
     "image_search": 30,
     "reverse_image_search": 60,
@@ -36,7 +37,7 @@ TOOL_RPC_LIMITS = {
 def _tool_budget(tool: str, cfg: GoogleSearchPluginConfig, direct_url: bool) -> int:
     backend = cfg.search_backend
     if tool == "web_search":
-        search = 0 if direct_url else min(2 * backend.timeout, _SEARCH_LIMIT)
+        search = 0 if direct_url else search_time_budget(cfg.engines, backend, cfg.models.llm_timeout_seconds)
         fetch = backend.content_timeout if direct_url or backend.fetch_content else 0
         return search + fetch + cfg.models.llm_timeout_seconds + _WEB_OVERHEAD
     if tool == "abbreviation_translate":

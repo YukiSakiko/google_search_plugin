@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import deque
-from functools import cached_property
+from functools import cached_property, partial
 from typing import TYPE_CHECKING
 
 from ..pipelines.engine_chain import EngineChain
@@ -65,18 +65,27 @@ class PluginRuntime:
         old = previous.config if previous else None
         backend = cfg.search_backend
         same_proxy = bool(old and old.search_backend.proxy == backend.proxy)
-        same_engines = bool(old and old.engines == cfg.engines and old.search_backend == backend)
+        same_public = bool(same_proxy and old.search_backend.strict_proxy_pinning == backend.strict_proxy_pinning)
+        same_engines = bool(
+            old and old.engines == cfg.engines and old.search_backend == backend
+            and old.models.llm_timeout_seconds == cfg.models.llm_timeout_seconds
+        )
 
         self.workers = previous.workers if previous else WorkerPool()
         self.transport = previous.transport if previous and same_proxy else HttpTransport()
         self.fetch_pool = (
-            previous.fetch_pool if previous and same_proxy else PublicFetchPool(proxy=backend.proxy or None)
+            previous.fetch_pool if previous and same_public else PublicFetchPool(
+                proxy=backend.proxy or None, strict_proxy_pinning=backend.strict_proxy_pinning
+            )
         )
         self.bot_name = previous.bot_name if previous else _BotName(ctx)
         self.chain = (
             previous.chain
             if previous and same_engines
-            else EngineChain(cfg.engines, backend, transport=self.transport, workers=self.workers)
+            else EngineChain(
+                cfg.engines, backend, transport=self.transport, workers=self.workers,
+                llm_timeout_seconds=cfg.models.llm_timeout_seconds,
+            )
         )
         if previous and old:
             self._reuse(previous, same_proxy, same_engines)
@@ -87,10 +96,12 @@ class PluginRuntime:
         old_backend = old.search_backend
         same_fetch = (
             same_proxy
+            and self.fetch_pool is previous.fetch_pool
             and old_backend.zhihu_cookies == backend.zhihu_cookies
             and old_backend.user_agents == backend.user_agents
             and old_backend.content_timeout == backend.content_timeout
             and old_backend.max_content_length == backend.max_content_length
+            and (same_engines or not (cfg.engines.you_contents_enabled and cfg.engines.you_api_keys))
             and all(
                 getattr(old.engines, key) == getattr(cfg.engines, key)
                 for key in ("you_api_keys", "you_contents_enabled", "you_contents_format", "you_contents_force")
@@ -124,7 +135,10 @@ class PluginRuntime:
         return ContentFetcher(
             backend_cfg=backend,
             engines_cfg=engines,
-            you_contents=self.chain.you_contents if engines.you_contents_enabled and engines.you_api_keys else None,
+            you_contents_factory=(
+                partial(self.chain.get_optional_engine, "you_contents")
+                if engines.you_contents_enabled and engines.you_api_keys else None
+            ),
             zhihu_extractor=ZhihuExtractor(
                 zhihu_cookies=backend.zhihu_cookies,
                 content_timeout=backend.content_timeout,
@@ -158,14 +172,10 @@ class PluginRuntime:
     def translator(self) -> NbnhhshTranslator:
         from ..translators import NbnhhshTranslator
 
-        cfg = self.config.translation
         return NbnhhshTranslator(
-            {
-                "timeout": cfg.timeout_seconds,
-                "max_retries": cfg.max_retries,
-                "proxy": self.config.search_backend.proxy,
-            },
+            self.config.translation,
             transport=self.transport,
+            proxy=self.config.search_backend.proxy or None,
         )
 
     @cached_property
