@@ -18,24 +18,30 @@ _URL_TASK = """[任务]
 文章请概括核心观点，产品页请说明用途和特性，新闻请交代事件要素。结合当前时间理解新闻。若网页缺乏实质内容，请说明。"""
 
 
-def _identity_header(bot_name: str) -> str:
+def _identity_header(bot_name: str, now: time.struct_time | None = None) -> str:
     name = (bot_name or "").strip()[:128] or "机器人"
-    return f"你的名字是{name}。现在是{time.strftime('%Y-%m-%d %H:%M:%S')}。"
+    current = time.strftime("%Y-%m-%d %H:%M:%S", now) if now is not None else time.strftime("%Y-%m-%d %H:%M:%S")
+    return f"你的名字是{name}。现在是{current}。"
 
 
 def _bounded_prompt(header: str, content: str, footer: str) -> str:
     available = max(0, MAX_PROMPT_CHARS - len(header) - len(footer))
-    return header + content[:available] + footer
+    return "".join((header, content[:available], footer))
 
 
-def build_summarize_prompt(*, bot_name: str, question: str, formatted_results: str) -> str:
-    header = f"{_identity_header(bot_name)}\n{_SEARCH_TASK}\n\n[搜索问题]\n{question[:4096]}\n\n[搜索到的资料]\n"
+def build_summarize_prompt(
+    *, bot_name: str, question: str, formatted_results: str, now: time.struct_time | None = None
+) -> str:
+    header = f"{_identity_header(bot_name, now)}\n{_SEARCH_TASK}\n\n[搜索问题]\n{question[:4096]}\n\n[搜索到的资料]\n"
     return _bounded_prompt(header, formatted_results, "\n\n[你的回答]")
 
 
-def build_url_summarize_prompt(*, bot_name: str, url: str, content: str) -> str:
-    header = f"{_identity_header(bot_name)}\n{_URL_TASK}\n\n[网页URL]\n{url[:2048]}\n\n[网页内容]\n"
-    return _bounded_prompt(header, (content or "")[:8000], "\n\n[你的总结]")
+def build_url_summarize_prompt(
+    *, bot_name: str, url: str, content: str, max_content_length: int = 0, now: time.struct_time | None = None
+) -> str:
+    header = f"{_identity_header(bot_name, now)}\n{_URL_TASK}\n\n[网页URL]\n{url[:2048]}\n\n[网页内容]\n"
+    limit = min(max_content_length, MAX_PROMPT_CHARS) if max_content_length > 0 else MAX_PROMPT_CHARS
+    return _bounded_prompt(header, content[:limit], "\n\n[你的总结]")
 
 
 def format_results_for_prompt(results: list[SearchResult], *, max_content_length: int | None = None) -> str:

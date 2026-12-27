@@ -28,12 +28,14 @@ class UrlPipeline:
         content_fetcher: ContentFetcher,
         llm_runner: LLMRunner,
         resolve_bot_name: Callable[[], Awaitable[str]] | None = None,
+        max_content_length: int = 0,
     ) -> None:
         self._fetcher = content_fetcher
         self._llm = llm_runner
         self._resolve_bot_name = resolve_bot_name
+        self._max_content_length = max_content_length
         self._cache = AsyncTTLCache[tuple[bytes, str], str](
-            maxsize=64, ttl=180, max_weight=1024 * 1024, weigh=sys.getsizeof
+            maxsize=256, ttl=600, max_weight=2 * 1024 * 1024, weigh=sys.getsizeof
         )
 
     def clear_cache(self) -> None:
@@ -46,7 +48,7 @@ class UrlPipeline:
         """只缓存成功的总结。避免把带签名的长 URL 长期保存在缓存键中。"""
         if not is_url(url):
             return ""
-        key = hashlib.sha256(url.encode()).digest(), bot_name
+        key = hashlib.sha256(url.partition("#")[0].encode()).digest(), bot_name
         try:
             return await self._cache.get_or_create(key, lambda: self._summarize(url, bot_name))
         except LLMCallError:
@@ -61,7 +63,9 @@ class UrlPipeline:
             bot_name = await self._resolve_bot_name()
         # 查询串可能含一次性签名，模型只需正文与来源路径。
         source = url.partition("?")[0].partition("#")[0]
-        prompt = build_url_summarize_prompt(bot_name=bot_name, url=source, content=content)
+        prompt = build_url_summarize_prompt(
+            bot_name=bot_name, url=source, content=content, max_content_length=self._max_content_length
+        )
         answer = await self._llm.generate(prompt)
         if not answer or not answer.strip():
             raise LLMCallError("网页总结为空")

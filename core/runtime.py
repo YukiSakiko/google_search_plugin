@@ -166,6 +166,7 @@ class PluginRuntime:
             content_fetcher=self.fetcher,
             llm_runner=LLMRunner(self.ctx, self.config.models),
             resolve_bot_name=self.bot_name,
+            max_content_length=self.config.search_backend.max_content_length,
         )
 
     @cached_property
