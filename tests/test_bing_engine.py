@@ -70,6 +70,46 @@ class BingTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(get.await_count, 4)
             self.assertEqual(get.await_args.kwargs["market"], "")
 
+    async def test_two_consecutive_empty_cn_pages_demote_cn_for_ten_minutes(self):
+        valid = card("https://site.example", "搜索测试")
+        cn, www = self.engine.base_urls
+        with (
+            patch("plugins.google_search_plugin.search_engines.bing.time") as clock,
+            patch.object(self.engine, "_get_next_page", side_effect=["", valid, "", valid, valid, valid]) as get,
+        ):
+            for now in (100, 130, 729, 730):
+                clock.monotonic.return_value = now
+                self.assertEqual(len(await self.engine.search("搜索测试", 1)), 1)
+        self.assertEqual([call.kwargs["base_url"] for call in get.await_args_list], [cn, www, cn, www, www, cn])
+
+    async def test_cn_stays_available_after_demotion_and_recovers_on_success(self):
+        valid = card("https://site.example", "搜索测试")
+        cn, www = self.engine.base_urls
+        self.engine._cn_demoted_until = 1000
+        with (
+            patch("plugins.google_search_plugin.search_engines.bing.time") as clock,
+            patch.object(self.engine, "_get_next_page", side_effect=[HtmlStatusError(503), "", valid, valid]) as get,
+        ):
+            clock.monotonic.return_value = 10
+            for _ in range(2):
+                self.assertEqual(len(await self.engine.search("搜索测试", 1)), 1)
+        self.assertEqual([call.kwargs["base_url"] for call in get.await_args_list], [www, www, cn, cn])
+
+    async def test_stalled_first_region_leaves_time_for_www(self):
+        self.engine.TIMEOUT = 0.45
+
+        async def fetch(url, **_options):
+            if url.startswith("https://cn.bing.com"):
+                await asyncio.Future()
+            if "images/search" in url:
+                return '<a class="iusc"><img src="https://img.example/photo.jpg"></a>'
+            return card("https://site.example", "搜索测试")
+
+        with patch.object(self.engine, "_get_html", side_effect=fetch) as get:
+            self.assertEqual(len(await self.engine.search("搜索测试", 1)), 1)
+            self.assertEqual(len(await self.engine.search_images("搜索测试", 1)), 1)
+        self.assertEqual(get.await_count, 4)
+
     async def test_malformed_images_do_not_consume_limit_or_block_domain_fallback(self):
         image = "https://img.example.org/photo.jpg"
         html = (

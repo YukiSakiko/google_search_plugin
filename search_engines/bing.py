@@ -75,6 +75,8 @@ class BingEngine(HtmlSearchEngine):
         super().__init__(config)
         self.region = self.config.get("region", "zh-CN")
         self._cooldowns: dict[tuple[str, str], float] = {}
+        self._cn_empty_responses = 0
+        self._cn_demoted_until = 0.0
 
     _decode_bing_redirect = staticmethod(decode_bing_redirect)
 
@@ -140,25 +142,45 @@ class BingEngine(HtmlSearchEngine):
         keywords = self._build_keywords(query)
         limit = self._limit(num_results)
         cn, www = self.base_urls
-        variants = [(cn, self.region), (www, self.region), (www, "")] if _CJK.search(query) else [(www, "")]
+        variants = [(www, "")]
+        if _CJK.search(query):
+            # 国内节点连续返回空壳时仍可作为最后一个备选，避免丢失只在该区域可用的结果。
+            variants = [(cn, self.region), (www, self.region), (www, "")]
+            if time.monotonic() < self._cn_demoted_until:
+                variants.append(variants.pop(0))
+        available = [pair for pair in dict.fromkeys(variants) if self._cooldowns.get(pair, 0) <= time.monotonic()]
         failure = None
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.TIMEOUT
         try:
-            async with asyncio.timeout(self.TIMEOUT):
-                for base, market in dict.fromkeys(variants):
-                    if self._cooldowns.get((base, market), 0) > time.monotonic():
-                        continue
+            async with asyncio.timeout_at(deadline):
+                for index, (base, market) in enumerate(available):
                     try:
-                        html = await self._get_next_page(query, base_url=base, market=market)
+                        # 节点挂起时给同一搜索的剩余变体留出请求时间。
+                        async with asyncio.timeout((deadline - loop.time()) / (len(available) - index)):
+                            html = await self._get_next_page(query, base_url=base, market=market)
                         failure = None
-                        if "b_algo" not in html:
+                        empty = "b_algo" not in html
+                        if base == cn:
+                            self._cn_empty_responses = self._cn_empty_responses + 1 if empty else 0
+                            if self._cn_empty_responses >= 2:
+                                self._cn_demoted_until = time.monotonic() + 600
+                                self._cn_empty_responses = 0
+                            elif not empty:
+                                self._cn_demoted_until = 0
+                        if empty:
                             self._cooldowns[base, market] = time.monotonic() + 30
                             del html
                             continue
-                        results = await self._parse_in_worker(self._parse_page_results, html, keywords, limit)
-                        del html
+                        try:
+                            results = await self._parse_in_worker(self._parse_page_results, html, keywords, limit)
+                        finally:
+                            del html
                         if results:
                             return results
                     except (ValueError, OSError) as exc:
+                        if base == cn:
+                            self._cn_empty_responses = 0
                         if isinstance(exc, HtmlStatusError) and exc.status in {403, 429}:
                             self._cooldowns[base, market] = time.monotonic() + 60
                         logger.info("Bing 搜索区域请求失败，异常类型 %s", type(exc).__name__)
@@ -217,13 +239,18 @@ class BingEngine(HtmlSearchEngine):
             return []
         limit = image_candidate_limit(self.max_results, num_results)
         params = urlencode({"q": query, "first": 1, "count": limit, "cw": 1177, "ch": 826, "FORM": "HDRSC2"})
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.TIMEOUT
         try:
-            async with asyncio.timeout(self.TIMEOUT):
-                for base in self.base_urls:
+            async with asyncio.timeout_at(deadline):
+                for index, base in enumerate(self.base_urls):
                     try:
-                        html = await self._get_html(f"{base}/images/search?{params}")
-                        results = await self._parse_in_worker(self._parse_images, html, base, query, limit)
-                        del html
+                        async with asyncio.timeout((deadline - loop.time()) / (len(self.base_urls) - index)):
+                            html = await self._get_html(f"{base}/images/search?{params}")
+                        try:
+                            results = await self._parse_in_worker(self._parse_images, html, base, query, limit)
+                        finally:
+                            del html
                         if results:
                             return results
                     except (OSError, ValueError) as exc:
