@@ -5,7 +5,6 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from urllib.parse import parse_qs, urlsplit
 
-from playwright.async_api import Error as PlaywrightError
 from plugins.google_search_plugin.search_engines.reverse_image.browser_runtime import missing_browser
 from plugins.google_search_plugin.search_engines.reverse_image.google_lens import (
     GoogleLensReverseEngine,
@@ -17,6 +16,10 @@ _PNG = b"\x89PNG\r\n\x1a\n" + bytes(32)
 
 class LensConcurrencyTests(unittest.IsolatedAsyncioTestCase):
     async def test_parallel_tabs_reuse_one_browser_then_retire_when_idle(self):
+        try:
+            from playwright.async_api import Error as PlaywrightError
+        except ImportError:
+            self.skipTest("未安装 Playwright")
         with tempfile.TemporaryDirectory() as root:
             lens = GoogleLensReverseEngine(profile_dir=root, idle_close_seconds=0.1, overview_wait_seconds=0)
             try:
@@ -54,6 +57,7 @@ class LensConcurrencyTests(unittest.IsolatedAsyncioTestCase):
                     try:
                         await asyncio.wait_for(started.wait(), 8)
                         self.assertEqual(len(context.pages), initial_pages + 3)
+                        tabs = set(context.pages)
                         self.assertEqual(lens._active, 3)
                         await lens.start_interactive_login()
                         self.assertFalse(lens.is_login_active())
@@ -62,8 +66,11 @@ class LensConcurrencyTests(unittest.IsolatedAsyncioTestCase):
                         release.set()
                         results = await asyncio.wait_for(asyncio.gather(*searches), 12)
                 self.assertEqual([item.matches[0].title for item in results], [f"Source {n}" for n in range(4)])
-                self.assertEqual(len(context.pages), initial_pages)
+                self.assertEqual(set(context.pages), tabs)
+                self.assertEqual(len(lens._blank_pages), 3)
+                self.assertTrue(all(page.url == "about:blank" for page in lens._blank_pages))
                 await asyncio.wait_for(closed.wait(), 5)
+                self.assertFalse(lens._blank_pages)
                 self.assertIsNone(lens._context)
             finally:
                 await lens.aclose()

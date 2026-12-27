@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-import asyncio
-import logging
 from collections.abc import Callable
 from typing import Any
+import asyncio
+import logging
+
+from .browser_runtime import bounded_call
 
 logger = logging.getLogger(__name__)
 _AUTH_COOKIES = frozenset({"SID", "HSID", "SSID", "SAPISID", "__Secure-1PSID", "__Secure-3PSID"})
@@ -18,8 +20,7 @@ def has_auth_cookie(cookies: list[dict[str, Any]]) -> bool:
 
 async def _authenticated(context: Any) -> bool | None:
     try:
-        async with asyncio.timeout(2):
-            cookies = await context.cookies("https://www.google.com")
+        cookies = await bounded_call(context.cookies("https://www.google.com"), 2)
     except Exception as exc:  # noqa: BLE001 - 兼容不同浏览器驱动的关闭异常。
         # 直接关窗时上下文先失效，此时保留窗口打开期间的最后一次判断。
         logger.debug("Google Lens 登录状态暂不可读：%s", type(exc).__name__)

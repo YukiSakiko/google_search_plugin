@@ -18,6 +18,58 @@ def context_stub():
 
 
 class LensBrowserTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cancelled_page_creation_sweeps_even_if_browser_never_returned_handle(self):
+        lens = GoogleLensReverseEngine()
+        orphan = SimpleNamespace(close=AsyncMock())
+        lens._context = ctx = context_stub()
+        started = asyncio.Event()
+
+        async def create_page():
+            ctx.pages.append(orphan)
+            started.set()
+            await asyncio.Future()
+
+        ctx.new_page = create_page
+        with (
+            patch.object(lens, "_upload_for_vsrid_url", return_value=("https://www.google.com/search", "")),
+            patch.object(runtime, "_LATE_HANDLE_TIMEOUT", 0.05),
+        ):
+            search = asyncio.create_task(lens.search(image_bytes=_PNG))
+            await asyncio.wait_for(started.wait(), 1)
+            search.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(search, 1)
+            await asyncio.wait_for(lens.aclose(), 1)
+        orphan.close.assert_awaited_once()
+        ctx.close.assert_awaited_once()
+
+    async def test_cleanup_deadline_is_shared_even_if_cancellation_is_ignored(self):
+        release = asyncio.Event()
+
+        async def ignore_cancel():
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                await release.wait()
+
+        lens = GoogleLensReverseEngine()
+        lens._context = SimpleNamespace(close=ignore_cancel)
+        lens._playwright = driver = SimpleNamespace(stop=AsyncMock())
+        tasks = {asyncio.create_task(ignore_cancel()) for _ in range(3)}
+        lens._driver_cleanups.update(tasks)
+        try:
+            with (
+                patch.object(runtime, "_CLOSE_TIMEOUT", 0.03),
+                patch.object(runtime, "_DRAIN_TIMEOUT", 0.05),
+                self.assertLogs(runtime.logger, level="WARNING"),
+            ):
+                await asyncio.wait_for(lens.aclose(), 0.5)
+            driver.stop.assert_awaited_once()
+            self.assertFalse(lens._lock.locked())
+        finally:
+            release.set()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
     async def test_broken_context_is_closed_before_trying_next_channel(self):
         lens = GoogleLensReverseEngine()
         broken = MagicMock(close=AsyncMock(), new_context=AsyncMock(side_effect=RuntimeError("context failed")))

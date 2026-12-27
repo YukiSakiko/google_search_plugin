@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-import asyncio
-import logging
-import shutil
 from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypeVar
 from urllib.parse import unquote, urlsplit
+import asyncio
+import logging
+import shutil
 
 logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
@@ -19,6 +19,7 @@ _LOGIN_MARKER = ".maibot-lens-login"
 _PROFILE_SIGNATURE = b"google_search_plugin/lens/v1\n"
 _CLOSE_TIMEOUT = 3.0
 _LATE_HANDLE_TIMEOUT = 5.0
+_DRAIN_TIMEOUT = 10.0
 LAUNCH_ARGS = [
     "--disk-cache-size=33554432",
     "--media-cache-size=1048576",
@@ -127,12 +128,43 @@ async def finish_cleanup(task: asyncio.Task[_T]) -> _T:
     return result
 
 
+def _consume(task: asyncio.Task[Any]) -> None:
+    if not task.cancelled():
+        task.exception()
+
+
+async def bounded_call(call: Coroutine[Any, Any, _T], seconds: float) -> _T:
+    """驱动可能吞掉取消，超时后不再阻塞其他句柄的清理。"""
+    task = asyncio.create_task(call)
+    try:
+        if not (await asyncio.wait({task}, timeout=seconds))[0]:
+            raise TimeoutError
+        return task.result()
+    finally:
+        if not task.done():
+            task.cancel()
+        task.add_done_callback(_consume)
+
+
+async def drain_cleanups(cleanups: set[asyncio.Task[None]]) -> None:
+    """等候晚到的启动句柄，整个集合共用一个截止时间。"""
+    if not cleanups:
+        return
+    done, pending = await asyncio.wait(tuple(cleanups), timeout=_DRAIN_TIMEOUT)
+    for task in done:
+        _consume(task)
+    if pending:
+        logger.warning("Lens 仍有 %d 个浏览器清理任务未退出", len(pending))
+        for task in pending:
+            task.cancel()
+            task.add_done_callback(_consume)
+
+
 async def close_handle(handle: Any, method: str = "close") -> bool:
     if handle is None:
         return True
     try:
-        async with asyncio.timeout(_CLOSE_TIMEOUT):
-            await getattr(handle, method)()
+        await bounded_call(getattr(handle, method)(), _CLOSE_TIMEOUT)
     except Exception as exc:  # noqa: BLE001 - 继续尝试其他独立句柄的清理。
         logger.debug("关闭浏览器资源 %s 失败：%s", method, type(exc).__name__)
         return False

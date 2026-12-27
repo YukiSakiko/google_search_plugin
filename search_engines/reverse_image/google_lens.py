@@ -12,16 +12,16 @@
 
 from __future__ import annotations
 
-import asyncio
-import logging
-import math
-import re
-import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
+import asyncio
+import logging
+import math
+import re
+import time
 
 from ...core.google_common import GOOGLE_INTERNAL_HOSTS, GOOGLE_SEARCH_DOMAINS, normalize_google_language
 from ...core.urls import normalize_url
@@ -38,9 +38,11 @@ from .base import (
 from .browser_runtime import (
     BrowserSession,
     acquire,
+    bounded_call,
     candidate_channels,
     close_handle,
     close_handles,
+    drain_cleanups,
     finish_cleanup,
     launch_session,
     prepare_profile_dir,
@@ -53,6 +55,7 @@ logger = logging.getLogger(__name__)
 
 _LENS_UPLOAD_URL = "https://lens.google.com/v3/upload"
 _LOGIN_FINISH_TIMEOUT = 5.0
+_SEARCH_TABS = 3
 _CAPTCHA_ERROR = "Google Lens 需要完成验证，请检查登录状态或稍后重试。"
 _CHALLENGE_SELECTOR = """() => !!document.querySelector(
     '.g-recaptcha, iframe[src*="recaptcha"], form#captcha-form, [name="solveSimpleChallenge"]'
@@ -241,7 +244,9 @@ class GoogleLensReverseEngine:
         self.overview_wait_seconds = max(0, min(30, int(overview_wait_seconds)))
 
         self._lock = asyncio.Lock()
-        self._slots = asyncio.Semaphore(3)
+        self._slots = asyncio.Semaphore(_SEARCH_TABS)
+        self._blank_pages: list[Any] = []
+        self._initial_pages: tuple[Any, ...] = ()
         self._active = 0
         self._idle = asyncio.Event()
         self._idle.set()
@@ -317,8 +322,7 @@ class GoogleLensReverseEngine:
         return await async_playwright().start()
 
     async def _drain_cleanups(self) -> None:
-        if self._driver_cleanups:
-            await asyncio.shield(asyncio.gather(*tuple(self._driver_cleanups), return_exceptions=True))
+        await drain_cleanups(self._driver_cleanups)
 
     async def _open_browser(self, profile_dir: str, *, headless: bool) -> BrowserSession:
         # 上一次取消的启动可能还持有相同目录的锁。
@@ -353,6 +357,7 @@ class GoogleLensReverseEngine:
 
         session = await self._open_browser(self.profile_dir, headless=self.headless)
         self._context, self._browser, self._playwright = session.context, session.browser, session.driver
+        self._initial_pages = tuple(session.context.pages)
         context_id = id(session.context)
 
         def disconnected(*_: Any) -> None:
@@ -623,7 +628,10 @@ class GoogleLensReverseEngine:
             return
         if not (await asyncio.wait({task}, timeout=_LOGIN_FINISH_TIMEOUT))[0]:
             task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+            if not (await asyncio.wait({task}, timeout=_LOGIN_FINISH_TIMEOUT))[0]:
+                raise TimeoutError("登录窗口尚未退出，暂不能使用其资料目录")
+        if not task.cancelled():
+            task.exception()
 
     async def reset_login_state(self) -> None:
         """清除本地持久化目录与风控冷却状态。"""
@@ -661,6 +669,38 @@ class GoogleLensReverseEngine:
         await self.finish_interactive_login()
         # 在刚创建未获得调度时就被取消的任务不会进入 finally。
         self._login_task = self._login_done_event = self._login_started_event = None
+
+    async def _take_page(self, context: Any) -> Any:
+        while self._blank_pages:
+            page = self._blank_pages.pop()
+            if not page.is_closed() and page.url == "about:blank":
+                return page
+            await close_handle(page)
+        return await acquire(context.new_page(), close_handle, self._driver_cleanups)
+
+    async def _return_page(self, page: Any, reusable: bool) -> None:
+        if page is None:
+            return
+        if reusable and not self._closed and not self._retire_browser and not self.cooldown_remaining_seconds():
+            try:
+                await bounded_call(page.goto("about:blank", wait_until="commit", timeout=2500), 3)
+                if not page.is_closed() and page.url == "about:blank" and len(self._blank_pages) < _SEARCH_TABS:
+                    self._blank_pages.append(page)
+                    return
+            except Exception as exc:  # noqa: BLE001 - 异常页面不得交给下一次搜索。
+                logger.debug("重置 Lens 标签页失败：%s", type(exc).__name__)
+        if not await close_handle(page):
+            self._retire_browser = True
+
+    async def _close_orphan_pages(self, released: Any) -> None:
+        # 最后一个搜索退出后才枚举，避免误关其他并发请求的标签页。
+        pages = getattr(self._context, "pages", ())
+        orphans = [
+            page for page in pages
+            if page is not released and page not in self._initial_pages and page not in self._blank_pages
+        ]
+        if orphans and not all(await asyncio.gather(*(close_handle(page) for page in orphans))):
+            self._retire_browser = True
 
     def _unavailable(self) -> ReverseImageOutput | None:
         if self._closed or not self.enabled:
@@ -702,6 +742,7 @@ class GoogleLensReverseEngine:
             timings: dict[str, float] = {}
             cold = False
             acquired = False
+            reusable = False
             page: Any = None
             try:
                 async with self._lock:
@@ -727,13 +768,14 @@ class GoogleLensReverseEngine:
                     return ReverseImageOutput(engine=self.engine, error=upload_err or "上传未拿到结果地址")
 
                 with _measure(timings, "导航"):
-                    page = await acquire(context.new_page(), close_handle, self._driver_cleanups)
+                    page = await self._take_page(context)
                     await page.goto(vsrid_url, wait_until="domcontentloaded", timeout=self.timeout * 1000)
                     if self._is_sorry_page(page.url, "") or await page.evaluate(_CHALLENGE_SELECTOR):
                         return self._challenge()
 
                 with _measure(timings, "提取"):
                     matches, ai_overview = await self._extract_from_page(page, max_results=max_results)
+                reusable = True
                 return ReverseImageOutput(
                     engine="google_lens",
                     matches=matches,
@@ -758,20 +800,20 @@ class GoogleLensReverseEngine:
                 return ReverseImageOutput(engine="google_lens", error=reason)
             finally:
                 if acquired:
-                    await finish_cleanup(asyncio.create_task(self._finish_search(page)))
+                    await finish_cleanup(asyncio.create_task(self._finish_search(page, reusable)))
                 logger.info(
                     "Google Lens 耗时：%s，阶段（秒）=%s，总计=%.3fs",
                     "冷启动" if cold else "复用浏览器", timings, time.perf_counter() - started,
                 )
 
-    async def _finish_search(self, page: Any) -> None:
-        if not await close_handle(page):
-            self._retire_browser = True
+    async def _finish_search(self, page: Any, reusable: bool) -> None:
+        await self._return_page(page, reusable)
         async with self._lock:
             self._active -= 1
             if self._active:
                 return
             self._idle.set()
+            await self._close_orphan_pages(page)
             if self._retire_browser or self._search_count >= 100 or self.cooldown_remaining_seconds():
                 await self._close_search_browser()
             else:
@@ -782,6 +824,8 @@ class GoogleLensReverseEngine:
         self._cancel_idle_timer()
         self._search_count = 0
         self._retire_browser = False
+        self._blank_pages.clear()
+        self._initial_pages = ()
         ctx, self._context = self._context, None
         browser, self._browser = self._browser, None
         pw, self._playwright = self._playwright, None
@@ -800,8 +844,12 @@ class GoogleLensReverseEngine:
         except TimeoutError:
             logger.debug("等待 Google Lens 标签页退出超时，继续关闭浏览器")
         async with self._lock:
-            await self._stop_interactive_login()
-            await self._close_search_browser()
+            try:
+                await self._stop_interactive_login()
+            except TimeoutError:
+                logger.warning("Google Lens 登录窗口关闭超时")
+            finally:
+                await self._close_search_browser()
         if self._idle_task is not None:
             await self._idle_task
         await self._drain_cleanups()
