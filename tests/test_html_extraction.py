@@ -32,6 +32,40 @@ class HtmlDecodingTests(unittest.TestCase):
 
 
 class ArticleTests(unittest.TestCase):
+    def test_script_heavy_spa_uses_one_small_tree_and_never_imports_article_extractor(self):
+        raw = (
+            "<html><head><meta charset='utf-8'><title>站点</title></head>"
+            "<body><div id='app'><main>请启用 JavaScript 继续阅读。</main></div>"
+            '<script type="application/json">{"payload":"' + "x" * 150_000 + '"}</script>'
+            "<footer>页脚</footer></body></html>"
+        ).encode()
+        with (
+            patch.object(html.lxml_html, "fromstring", wraps=html.lxml_html.fromstring) as parse,
+            patch.object(html, "_article_extractor", side_effect=AssertionError("短页面无需正文提取器")),
+        ):
+            self.assertEqual(html.extract_article(raw, "utf-8", "", 3000), "请启用 JavaScript 继续阅读。")
+        parse.assert_called_once()
+        self.assertLess(len(parse.call_args.args[0]), 500)
+        self.assertIn('<script type="application/json"></script>', parse.call_args.args[0])
+
+    def test_inline_script_filter_keeps_ambiguous_markup_and_plain_text(self):
+        script = b"<script>" + b"a" * 4096 + b"</script>"
+        for source in (
+            b"<textarea>" + script + b"</textarea>",
+            b"<div title='" + script + b"'>visible</div>",
+            b"<!--" + script + b"-->",
+            b"<script data-value='>'>" + b"a" * 4096 + b"</script>",
+            b"<script>" + b"a" * 4096 + b"<section></script>",
+            script[:-9],
+        ):
+            self.assertIs(html._compact_script(source), source)
+        self.assertEqual(html.extract_article(script, "utf-8", "", 0, "text/plain"), script.decode("ascii"))
+        with patch.object(html, "_article_extractor") as extract:
+            extract.return_value.return_value = "表格说明" * 40
+            source = b"<article><table><tr><td>42</td></tr></table></article>"
+            self.assertEqual(html.extract_article(b"<body>" + script + source + b"</body>", None, "", 4), "表格说明")
+            extract.assert_called_once()
+
     def test_simple_semantic_article_uses_only_declared_paragraphs(self):
         source = (
             "<body><nav>navigation</nav><main><article><h1>标题</h1>"

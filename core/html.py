@@ -7,6 +7,7 @@ import logging
 import re
 from functools import cache
 from html.parser import HTMLParser
+from threading import local
 
 from lxml import etree
 from lxml import html as lxml_html
@@ -14,13 +15,28 @@ from lxml import html as lxml_html
 logger = logging.getLogger(__name__)
 _META_CHARSET = re.compile(rb"""<meta\b[^>]{0,1024}?\bcharset\s*=\s*['"]?\s*([a-z0-9._-]+)""", re.IGNORECASE)
 _XML_DECLARATION = re.compile(r"^\s*<\?xml\b[^>]*\?>", re.IGNORECASE)
+_SCRIPT_OPEN = re.compile(rb"""<script(?:\s(?:[^<>"']++|"[^<>"]*+"|'[^<>']*+')*+)?>""")
+_RAW_CONTEXT = re.compile(rb"<(?:textarea|xmp|plaintext|iframe|noembed|noscript|script)\b", re.IGNORECASE)
 _NOISE = ("script", "style", "noscript", "nav", "header", "footer", "aside", "iframe", "template", "svg")
+_CONTAINERS = {"body", "div", "main", "section"}
 _ARTICLE_BLOCKS = {"p", "h1", "h2", "h3", "h4", "h5", "h6"}
+_TEXT_LEAVES = _CONTAINERS | _ARTICLE_BLOCKS | {"span"}
 _INLINE_TAGS = {"a", "b", "em", "i", "mark", "s", "small", "span", "strong", "sub", "sup", "u"}
 _CHARSETS = re.compile(
     r"(?:utf-8(?:-sig)?|utf-16(?:-be|-le)?|utf-32(?:-be|-le)?|gb18030|big5(?:hkscs)?|shift_jis|"
     r"euc_jp|euc_kr|iso2022_jp|iso8859-\d+|cp\d+|koi8-[ru]|ascii)"
 )
+
+
+class _Parsers(local):
+    """每个工作线程复用自己的解析器，避免跨线程争用 libxml2 解析上下文。"""
+
+    def __init__(self) -> None:
+        self.html = lxml_html.HTMLParser(no_network=True, remove_comments=True)
+        self.article_headers = etree.XPath("descendant-or-self::article/header")
+
+
+_parsers = _Parsers()
 
 
 def _charset(value: str | None) -> str | None:
@@ -45,6 +61,11 @@ def decode_html(raw: bytes, http_charset: str | None) -> str:
         return raw.decode("utf-32", errors="replace")
     if raw.startswith((codecs.BOM_UTF16_BE, codecs.BOM_UTF16_LE)):
         return raw.decode("utf-16", errors="replace")
+    if http_charset in {"utf-8", "utf8"}:
+        try:
+            return raw.decode("utf-8")
+        except UnicodeError:
+            pass
     meta = _META_CHARSET.search(raw[:4096])
     candidates = (_charset(http_charset), _charset(meta[1].decode("ascii")) if meta else None, "utf-8", "gb18030")
     for encoding in dict.fromkeys(candidates):
@@ -88,12 +109,12 @@ def parse_html(text: str) -> lxml_html.HtmlElement | None:
     if not text or text.isspace():
         return None
     # 即使未超字节上限，数十万个空标签也能让 DOM 占用远超原始文本。
-    if text.count("<") > 120_000:
+    if len(text) > 120_000 and text.count("<") > 120_000:
         return None
     try:
         return lxml_html.fromstring(
             _XML_DECLARATION.sub("", text, count=1),
-            parser=lxml_html.HTMLParser(no_network=True, remove_comments=True),
+            parser=_parsers.html,
         )
     except (etree.ParserError, etree.XMLSyntaxError, ValueError):
         return None
@@ -171,12 +192,15 @@ def extract_fragment(text: str, max_length: int) -> str:
 
 
 def _simple_article(body: lxml_html.HtmlElement, limit: int) -> str | None:
-    """只有独占页面的标题、段落文章才能直接读取。混排、表格和列表留给正文提取器。"""
+    """独占页面的纯文字或标题、段落文章可直接读取。混排、表格和列表留给正文提取器。"""
     node = body
-    while node.tag in {"body", "div", "main", "section"} and len(node) == 1:
+    while node.tag in _CONTAINERS and len(node) == 1:
         if (node.text or "").strip() or (node[0].tail or "").strip():
             return None
         node = node[0]
+    if node.tag in _TEXT_LEAVES and not len(node):
+        value = (node.text or "").strip()
+        return value[:limit] if limit > 0 else value
     if node.tag != "article" or (node.text or "").strip():
         return None
     parts = []
@@ -189,7 +213,8 @@ def _simple_article(body: lxml_html.HtmlElement, limit: int) -> str | None:
         # 即使文本预算耗尽，也要确认后续没有表格、列表或其他混排内容。
         if limit > 0 and length > limit and paragraphs >= 2:
             continue
-        line = " ".join(child.text_content().split())
+        value = child.text_content() if len(child) else (child.text or "")
+        line = " ".join(value.split())
         if not line:
             continue
         parts.append(line)
@@ -201,26 +226,50 @@ def _simple_article(body: lxml_html.HtmlElement, limit: int) -> str | None:
     return article[:limit] if limit > 0 else article
 
 
+def _compact_script(raw: bytes) -> bytes:
+    """首个大脚本占据页面主体时，在解码和建树前去掉无标记的负载，保留开闭标签。"""
+    if len(raw) < 2048:
+        return raw
+    start = raw.find(b"<script", 0, 16384)
+    if start < 0 or not (opening := _SCRIPT_OPEN.match(raw, start, start + 1024)):
+        return raw
+    end = raw.find(b"<", opening.end())
+    if end - opening.end() < len(raw) // 2 or not raw.startswith(b"</script>", end):
+        return raw
+    # 属性、注释或文本框里出现的标签样例不能视作真实脚本。
+    if (
+        raw.rfind(b"<", 0, start) > raw.rfind(b">", 0, start)
+        or raw.rfind(b"<!--", 0, start) > raw.rfind(b"-->", 0, start)
+        or _RAW_CONTEXT.search(raw, 0, start)
+    ):
+        return raw
+    return raw[: opening.end()] + raw[end:]
+
+
 def extract_article(
     raw: bytes, http_charset: str | None, url: str, max_length: int, content_type: str = "text/html"
 ) -> str | None:
-    text = decode_html(raw, http_charset)
     if content_type == "text/plain":
-        text = text.strip()
+        text = decode_html(raw, http_charset).strip()
         return (text[:max_length] if max_length > 0 else text) or None
+    compact = _compact_script(raw)
+    was_compacted = compact is not raw
+    text = decode_html(compact, http_charset)
+    del compact
     tree = parse_html(text)
     if tree is None:
         return None
     # article 自身的 header 通常包含标题，清除站点页眉前先保留其子节点。
-    for header in tree.xpath("descendant-or-self::article/header"):
+    for header in _parsers.article_headers(tree):
         header.drop_tag()
     etree.strip_elements(tree, *_NOISE, with_tail=False)
     body = tree.find("body")
     if body is None:
         body = tree
-    if article := _simple_article(body, max_length):
-        return article
-    if len(text) > 200:
+    article = _simple_article(body, max_length)
+    if article is not None:
+        return article or None
+    if was_compacted or len(text) > 200:
         try:
             extracted = _article_extractor()(
                 tree,
