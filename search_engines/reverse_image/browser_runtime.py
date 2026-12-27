@@ -211,7 +211,7 @@ async def launch_session(
                     )
                 else:
                     browser = await driver.chromium.launch(**launch)
-                    context = await browser.new_context(**options)
+                    context = await browser.new_context(**options, accept_downloads=False)
             except asyncio.CancelledError:
                 await close_handles(None, browser, None)
                 raise

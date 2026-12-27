@@ -28,7 +28,6 @@ from plugins.google_search_plugin.search_engines.reverse_image.base import (
     normalize_match_url,
     parse_cookie_header,
 )
-from plugins.google_search_plugin.search_engines.reverse_image.bing_visual import BingVisualEngine
 from plugins.google_search_plugin.search_engines.reverse_image.google_lens import (
     GoogleLensReverseEngine,
     _clean_ai_overview_text,
@@ -178,15 +177,6 @@ class ReverseImageParserTests(unittest.TestCase):
         self.assertEqual(matches[0].url, "https://danbooru.donmai.us/posts/6604314")
         self.assertEqual(matches[0].source, "danbooru.donmai.us")
         self.assertEqual(tags, ["bang dream", "chihaya anon"])
-
-    def test_bing_parse_sbi_html_extracts_m_json_and_skips_internal(self) -> None:
-        m1 = json.dumps({"t": "肥鱼造反证据存档_bilibili", "dm": "bilibili.com", "purl": "https://www.bilibili.com/video/BV1xx/"})
-        m2 = json.dumps({"t": "Bing Internal", "dm": "bing.com", "purl": "https://www.bing.com/images/abc"})
-        html_doc = f"<a m='{m1}'></a><a m='{m2}'></a>"
-        matches = BingVisualEngine.parse_sbi_html(html_doc, max_results=5)
-        self.assertEqual(len(matches), 1)
-        self.assertEqual(matches[0].title, "肥鱼造反证据存档_bilibili")
-        self.assertEqual(matches[0].url, "https://www.bilibili.com/video/BV1xx/")
 
     def test_google_lens_helpers(self) -> None:
         self.assertTrue(GoogleLensReverseEngine._is_sorry_page("https://www.google.com/sorry/index?continue=...", ""))

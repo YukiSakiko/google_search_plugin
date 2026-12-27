@@ -1,7 +1,7 @@
 """反向以图搜图流水线（Google Lens → Yandex → Bing 自动降级）。
 
 职责:
-- 串联 Google Lens（Playwright 持久化目录 / Cookie 注入）与纯 HTTP 引擎（Yandex / Bing）
+- 串联 Google Lens、Yandex 和独立浏览器会话内的 Bing Visual Search
 - 基于图片内容哈希做 TTL 缓存，避免群聊重复发同一表情包时反复请求搜索引擎
 - 可选复用 ContentFetcher 对头部匹配页面补充网页正文
 - 直接输出结构化 Markdown 结果给 MaiBot Planner，由 Planner 结合对话上下文总结，不额外消耗插件内部 LLM
@@ -81,9 +81,13 @@ def _lens_links_only(output: ReverseImageOutput) -> bool:
     return output.engine == "google_lens" and bool(output.matches) and not output.ai_overview.strip()
 
 
+def _bing_label_only(output: ReverseImageOutput) -> bool:
+    return output.engine == "bing" and bool(output.tags) and not output.matches and not output.ai_overview.strip()
+
+
 def _stage_limits(search_timeout: int, overview_wait_seconds: int = 6) -> tuple[int, int, int]:
     timeout = max(1, search_timeout or 20)
-    return min(30, timeout + overview_wait_seconds), min(15, timeout), min(10, timeout)
+    return min(30, timeout + overview_wait_seconds), min(15, timeout), min(24, timeout)
 
 
 def reverse_rpc_budget(cfg: ReverseImageSection, backend: SearchBackendSection) -> int:
@@ -147,7 +151,8 @@ def format_reverse_image_output(
 
     if output.tags:
         lines.append("")
-        lines.append(f"### 识别标签\n{', '.join(output.tags[:8])}")
+        heading = "必应推测的检索词" if output.engine == "bing" else "识别标签"
+        lines.append(f"### {heading}\n{', '.join(output.tags[:8])}")
 
     if output.matches:
         lines.append("")
@@ -161,8 +166,10 @@ def format_reverse_image_output(
                     detail = detail[:max_content_length] + "..."
                 lines.append(f"   {detail}")
 
-    lines.append("")
-    lines.append("提示：如需深入了解某个关联网页的完整详情，可调用 web_search 并直接传入对应 URL。")
+        lines.append("")
+        lines.append("如需了解某个关联网页，可调用 web_search 并传入该链接。")
+    elif _bing_label_only(output):
+        lines.extend(("", "未取得本次识图的来源网页，检索词只能作为线索。"))
     return "\n".join(lines).strip()
 
 
@@ -225,10 +232,7 @@ class ReverseImagePipeline:
             enabled=bool(reverse_cfg.bing_enabled),
             proxy=proxy,
             timeout=bing_timeout,
-            language=hl,
-            user_agent=backend_cfg.user_agents[0] if backend_cfg.user_agents else "",
-            transport=transport,
-            workers=workers,
+            browser_channel=reverse_cfg.google_lens_browser_channel,
         )
 
         self._image_cache = AsyncTTLCache[str, _CacheEntry](
@@ -305,13 +309,14 @@ class ReverseImagePipeline:
         # 不向服务商转发带签名或临时凭据的地址，改为上传本地校验后的图片。
         url = urlsplit(image_url)
         public_url = image_url if not url.query and not url.fragment else ""
-        deadline = time.monotonic() + 60 - 5 - min(self._backend.content_timeout, 8)
+        download = min(self._backend.content_timeout, 8) if image_url else 0
+        deadline = time.monotonic() + 60 - 5 - download
         if self._cfg.fetch_content:
             deadline -= min(self._backend.content_timeout, 4)
         for index, (engine, cap) in enumerate(stages):
-            reserve = sum(min(5, later_cap) for _, later_cap in stages[index + 1:])
+            reserve = sum(min(14 if later is self.bing else 5, later_cap) for later, later_cap in stages[index + 1:])
             available = max(0, int(deadline - time.monotonic()) - reserve)
-            source = "" if engine is self.google_lens else public_url
+            source = public_url if engine is self.yandex else ""
             output = await _run_stage(
                 engine.engine, min(cap, available),
                 engine.search(image_bytes=None if source else image_bytes, image_url=source, max_results=max_results),
@@ -359,7 +364,8 @@ class ReverseImagePipeline:
                     output, max_content_length=min(self._backend.max_content_length or 800, 1200),
                 )
                 ttl = self._cfg.cache_ttl_seconds
-                if ttl > 0 and _lens_links_only(output):
+                partial = _lens_links_only(output) or _bing_label_only(output)
+                if ttl > 0 and partial:
                     attempts = self._retry_counts.get(key) or 0
                     ttl = min(ttl, _LINKS_ONLY_RETRIES[attempts])
                     self._retry_counts.put(key, min(attempts + 1, len(_LINKS_ONLY_RETRIES) - 1))

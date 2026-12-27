@@ -74,6 +74,22 @@ class LensOverviewCacheTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(pipe.search_raw.await_count, 2)
                     self.assertEqual(pipe.download_image_url.await_count, 2)
 
+    async def test_bing_label_alone_does_not_prevent_later_source_lookup(self):
+        pipe = self.make_pipeline()
+        self.addAsyncCleanup(pipe.aclose)
+        pipe.search_raw = AsyncMock(side_effect=[
+            ReverseImageOutput(engine="bing", tags=["star"]),
+            ReverseImageOutput(engine="bing", tags=["star"], matches=[MATCH]),
+        ])
+        clock = SimpleNamespace(monotonic=MagicMock(return_value=100))
+        with patch("plugins.google_search_plugin.core.cache.time", clock):
+            first = await pipe.run(image_bytes=PNG)
+            self.assertIn("只能作为线索", first)
+            self.assertEqual(await pipe.run(image_bytes=PNG), first)
+            clock.monotonic.return_value = 116
+            self.assertIn(MATCH.url, await pipe.run(image_bytes=PNG))
+            self.assertEqual(pipe.search_raw.await_count, 2)
+
     async def test_non_google_results_do_not_claim_a_missing_google_overview(self):
         pipe = self.make_pipeline()
         pipe.search_raw = AsyncMock(return_value=ReverseImageOutput(engine="yandex", matches=[MATCH]))

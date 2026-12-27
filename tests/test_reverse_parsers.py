@@ -6,7 +6,6 @@ from plugins.google_search_plugin.search_engines.reverse_image.base import (
     deduplicate_matches,
     normalize_match_url,
 )
-from plugins.google_search_plugin.search_engines.reverse_image.bing_visual import BingVisualEngine
 from plugins.google_search_plugin.search_engines.reverse_image.yandex_visual import YandexVisualEngine
 
 
@@ -46,10 +45,3 @@ class ReverseParserTests(unittest.TestCase):
         matches, _ = YandexVisualEngine.parse_sites_html(doc, 1)
         self.assertEqual([item.title for item in matches], ["good"])
         self.assertTrue(YandexVisualEngine._is_captcha_response("", "Подтвердите, что вы не робот"))
-
-    def test_bing_accepts_alternative_url_field_and_skips_broken_cards(self):
-        doc = "<a m='bad purl'></a>" + "<a m='" + json.dumps({
-            "name": "Source", "hostPageUrl": "https://example.org/ok",
-        }) + "'></a>"
-        matches = BingVisualEngine.parse_sbi_html(doc, 3)
-        self.assertEqual([item.url for item in matches], ["https://example.org/ok"])
