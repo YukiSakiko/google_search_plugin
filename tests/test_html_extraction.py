@@ -66,11 +66,11 @@ class ArticleTests(unittest.TestCase):
             self.assertEqual(html.extract_article(b"<body>" + script + source + b"</body>", None, "", 4), "表格说明")
             extract.assert_called_once()
 
-    def test_repeated_navigation_keeps_different_blocks_and_interleaved_text(self):
+    def test_navigation_preserves_interleaved_text_and_unknown_structures(self):
         nav = b"<aside><span>Navigation</span></aside>"
         different = b"<aside><span>Different label</span></aside>"
         source = b"<body>" + nav * 377 + different + b"<div>first</div>" + nav + b"<div>last</div></body>"
-        self.assertEqual(html._compact_markup(source), source.replace(nav * 377, nav))
+        self.assertEqual(html._compact_markup(source), source.replace(nav * 377 + different, b""))
         result = html.extract_article(source, "utf-8", "", 3000)
         self.assertIn("first", result)
         self.assertIn("last", result)
@@ -82,6 +82,28 @@ class ArticleTests(unittest.TestCase):
         self.assertLess(len(html._compact_markup(source)), 128)
         for source in (b"<textarea>" + nav * 300 + b"</textarea>", (different + b"<section>keep</section>") * 300):
             self.assertIs(html._compact_markup(source), source)
+
+    def test_compaction_matches_full_tree_for_articles_tables_and_mixed_layouts(self):
+        nav = "".join(f"<aside><a href='/n/{i}'>导航 {i}</a></aside>" for i in range(180))
+        state = '<script type="application/json">{"data":"' + "x" * 20_000 + '"}</script>'
+        paragraph = "<p>正文单元中包含普通文本、数字 42 和 <strong>强调标签</strong>。</p>"
+        for layout in (
+            "<article><header><h1>主标题</h1></header>" + paragraph * 6 + "</article>",
+            "<article>" + paragraph * 5 + "<table><tr><td>表格内容</td><td>42</td></tr></table></article>",
+            "<main><h2>标题</h2>" + paragraph * 4 + "<ul><li>条目一</li><li>条目二</li></ul></main>",
+            "<section><article>" + paragraph * 3 + "</article><article>" + paragraph * 4 + "</article></section>",
+        ):
+            raw = f"<html><body>{nav}{state}{layout}<footer>页脚</footer></body></html>".encode()
+            self.assertLess(len(html._compact_markup(raw)), len(raw) // 4)
+            for limit in (0, 50, 3000):
+                with self.subTest(limit=limit, layout=layout[:30]):
+                    with patch.object(html, "_compact_markup", side_effect=lambda data: data):
+                        expected = html.extract_article(raw, "utf-8", "https://example.org/news", limit)
+                    actual = html.extract_article(raw, "utf-8", "https://example.org/news", limit)
+                    self.assertEqual(actual, expected)
+                    self.assertIn("正文单元", actual)
+                    self.assertNotIn("导航", actual)
+                    self.assertNotIn("页脚", actual)
 
     def test_simple_semantic_article_uses_only_declared_paragraphs(self):
         source = (

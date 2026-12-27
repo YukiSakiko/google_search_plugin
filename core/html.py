@@ -18,12 +18,12 @@ _XML_DECLARATION = re.compile(r"^\s*<\?xml\b[^>]*\?>", re.IGNORECASE)
 _ATTRIBUTES = rb"""(?:\s(?:[^<>"']++|"[^<>"]*+"|'[^<>']*+')*+)?"""
 _SCRIPT_OPEN = re.compile(rb"<script" + _ATTRIBUTES + rb">")
 _RAW_CONTEXT = re.compile(rb"<(?:textarea|xmp|plaintext|iframe|noembed|noscript|script)\b", re.IGNORECASE)
-_NAVIGATION = re.compile(
-    rb"<(?P<tag>aside|nav|footer)" + _ATTRIBUTES + rb">"
+_NAV_START = re.compile(rb"<(?:aside|nav|footer)(?=[\s>])")
+_NAVIGATION_RUN = re.compile(
+    rb"(?:\s*+<(?P<tag>aside|nav|footer)" + _ATTRIBUTES + rb">"
     rb"(?:[^<]++|</?(?:a|span|b|strong|em|i|li|ul|p|div)" + _ATTRIBUTES + rb">)*+"
-    rb"</(?P=tag)>\s*+"
+    rb"</(?P=tag)>)++"
 )
-_NAVIGATION_RUN = re.compile(rb"(?:" + _NAVIGATION.pattern + rb")++")
 _NOISE = ("script", "style", "noscript", "nav", "header", "footer", "aside", "iframe", "template", "svg")
 _CONTAINERS = {"body", "div", "main", "section"}
 _ARTICLE_BLOCKS = {"p", "h1", "h2", "h3", "h4", "h5", "h6"}
@@ -242,37 +242,22 @@ def _markup_boundary(raw: bytes, start: int, offset: int = 0) -> bool:
     )
 
 
-def _repeated_navigation(raw: bytes) -> tuple[int, int]:
-    """预先收缩连续的简单导航区，保留第一份让 DOM 正常处理边界。"""
-    if len(raw) < 8192 or not (match := _NAVIGATION.search(raw, 0, 16384)):
+def _navigation_span(raw: bytes) -> tuple[int, int]:
+    """仅跳过连续闭合的导航块，遇到混排、脚本或不完整的节点交还 DOM。"""
+    if len(raw) < 8192 or not (match := _NAV_START.search(raw, 0, 16384)):
         return 0, 0
-    start, first = match.span()
-    block = width = first - start
-    view = memoryview(raw)
-    end = first
-    # 按已匹配长度倍增比较，避免为重复区分配中间副本。
-    while raw.startswith(view[start : start + width], end):
-        end += width
-        width *= 2
-    while width > block:
-        width //= 2
-        if raw.startswith(view[start : start + width], end):
-            end += width
-    if end == first:
-        # 导航文字不同也可安全移除完整的连续区块，限制单次正则扫描量。
-        run = _NAVIGATION_RUN.match(raw, first, first + 128 * 1024)
-        if run:
-            end = run.end()
-    if end - first < 4096 or not _markup_boundary(raw, start):
+    start = match.start()
+    run = _NAVIGATION_RUN.match(raw, start, start + 128 * 1024)
+    if not run or run.end() - start < 4096 or not _markup_boundary(raw, start):
         return 0, 0
-    return first, end
+    return run.span()
 
 
 def _compact_markup(raw: bytes) -> bytes:
     """减少解码和建树前的冗余输入，大脚本只移除不含标记的负载，保留开闭标签。"""
     if len(raw) < 2048:
         return raw
-    keep, offset = _repeated_navigation(raw)
+    keep, offset = _navigation_span(raw)
     start = raw.find(b"<script", offset, offset + 16384)
     if start >= 0 and (opening := _SCRIPT_OPEN.match(raw, start, start + 1024)):
         end = raw.find(b"<", opening.end())
