@@ -80,7 +80,10 @@ class SearchTools:
 
         async with asyncio.timeout_at(cutoff(config)) as deadline:
             async with self._use_runtime(
-                browser=tool == "reverse_image_search" and config.reverse_image.enabled
+                browser=(
+                    tool == "reverse_image_search" and config.reverse_image.enabled
+                    and config.reverse_image.google_lens_enabled
+                )
             ) as runtime:
                 if runtime.config is not config:
                     deadline.reschedule(cutoff(runtime.config))

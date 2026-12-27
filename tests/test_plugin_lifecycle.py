@@ -160,6 +160,13 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
             await task
         self.assertFalse(runtime._active)
 
+    async def test_http_reverse_search_does_not_wait_for_retiring_lens(self):
+        self.raw["reverse_image"].update(google_lens_enabled=False, bing_enabled=True)
+        await self.update()
+        with patch.object(self.plugin._retired, "wait_for_browser", new_callable=AsyncMock) as wait:
+            async with self.plugin._tool_runtime("reverse_image_search"):
+                wait.assert_not_awaited()
+
     async def test_reverse_deadline_includes_wait_for_previous_browser(self):
         async def blocked():
             await asyncio.Future()
@@ -263,9 +270,12 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         old = self.plugin._runtime
         old.reverse = SimpleNamespace(aclose=AsyncMock())
         self.raw["reverse_image"]["enabled"] = False
-        with patch.object(self.plugin, "_build_runtime", side_effect=RuntimeError("private-value")):
-            with self.assertLogs(level="ERROR") as logs, self.assertRaises(RuntimeError):
-                await self.update()
+        with (
+            patch.object(self.plugin, "_build_runtime", side_effect=RuntimeError("private-value")),
+            self.assertLogs(level="ERROR") as logs,
+            self.assertRaises(RuntimeError),
+        ):
+            await self.update()
         self.assertNotIn("private-value", str(logs.output))
         self.assertIs(old, self.plugin._runtime)
         old.reverse.aclose.assert_not_awaited()
